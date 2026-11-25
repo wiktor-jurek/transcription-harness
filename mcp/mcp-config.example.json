@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "musescore": {
+      "command": "musescore-mcp",
+      "args": [],
+      "env": {
+        "MUSESCORE_MCP_HOST": "localhost",
+        "MUSESCORE_MCP_PORT": "8765"
+      }
+    }
+  }
+}
