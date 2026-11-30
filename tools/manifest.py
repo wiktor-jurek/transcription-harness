@@ -108,6 +108,13 @@ def default_manifest(slug: str, title: str = "", composer: str = "", source_file
             "source_of_truth": "musicxml",
             "last_exported_xml_at": None,
         },
+        "review": {
+            "max_passes": 2,
+            "ship_threshold": 85.0,
+            "min_gain": 3.0,
+            "passes_completed": 0,
+            "history": [],
+        },
     }
 
 
