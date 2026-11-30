@@ -53,10 +53,18 @@ Before blindly running defaults on an unfamiliar instrument or demanding recordi
    - Run `tools/inspect_measures.py transcriptions/<slug> --flagged` for A/B audio slices, beat frames, and pitch-exact residual proposals.
    - Apply surgical edits via `tools/patch_score.py transcriptions/<slug> try-patch --patch '...'` so every patch is verified monotonically against the source audio.
    - If built-in extraction fundamentally struggles with the instrument, pivot to [`extend-harness`](../extend-harness/SKILL.md) to research and add a stronger backend.
-5. **Fresh-context Critic Review:** Run an independent verification pass inspecting `renders/verification_report.json`, every `renders/<slug>-*.png` page, and any `inspect/` frames before delivering.
+5. **Bounded Weirdness & Quality Rubric Pass:** Run:
+   ```bash
+   tools/.venv/bin/python tools/review_score.py transcriptions/<slug>
+   ```
+   - Inspect `renders/score_review.json` (5 dimensions × 20 pts = 100 pts) and its `top_actions` (max 5 anomalies such as re-trigger stutters, string hops, fret whiplash, semitone crunches, octave blips, crowded chords, or section shifts).
+   - **Follow `stop_gate.should_stop` strictly to prevent recursive spirals:**
+     - Stop immediately if score `>= 85` with `0 high` findings, or `2/2` polish passes are used, or the last pass gained `< +3.0` pts.
+     - Otherwise fix up to 3–5 top `high`/`medium` items via `patch_score.py try-patch` (skipping any edit rolled back for hurting audio fidelity) and re-run `review_score.py`.
+6. **Fresh-context Critic Review:** Run an independent verification pass inspecting `renders/verification_report.json`, `renders/score_review.json`, every `renders/<slug>-*.png` page, and any `inspect/` frames before delivering.
 
 ## Stage 4 - Present & Refine Live via MuseScore MCP
 
-1. Embed rendered PNG pages directly and link `.mscz`, `.pdf`, `verification_report.json`, and the bundle folder.
-2. Summarize verified musical facts (instrument/backend used, key, tempo, structure, verification metrics, patches applied, and any harness extensions added).
+1. Embed rendered PNG pages directly and link `.mscz`, `.pdf`, `verification_report.json`, `score_review.json`, and the bundle folder.
+2. Summarize verified musical facts (instrument/backend used, key, tempo, structure, verification metrics, rubric score, patches applied, and any harness extensions added).
 3. Offer live bar-by-bar refinement via `lenborje/musescore-mcp`. Once live GUI edits begin, treat `.mscz` as source of truth and use `render_verify.py --input score/<slug>.mscz --export-xml` to verify and sync XML.
