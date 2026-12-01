@@ -98,6 +98,7 @@ def main() -> int:
     parser.add_argument("--slug", help="Target transcription slug (default: slugified filename)")
     parser.add_argument("--title", default="", help="Piece title")
     parser.add_argument("--composer", default="", help="Composer / artist")
+    parser.add_argument("--arranger", default="", help="Arranger credit (e.g. '@handle (TikTok)')")
     parser.add_argument("--instrument", default="acoustic-guitar", help="Primary instrument (e.g. acoustic-guitar, tin-whistle, piano, drum-kit, fiddle, voice, bass-guitar)")
     parser.add_argument("--backend", default="auto", choices=sorted(VALID_BACKENDS), help="Extraction backend (default: auto from instrument)")
     parser.add_argument("--mix-type", default="solo", choices=sorted(VALID_MIX_TYPES), help="solo or mix")
@@ -147,6 +148,7 @@ def main() -> int:
         slug=slug,
         title=args.title or slug.replace("-", " ").title(),
         composer=args.composer,
+        arranger=args.arranger,
         source_file=f"source/{dst.name}",
     )
     manifest["media"] = media_meta
