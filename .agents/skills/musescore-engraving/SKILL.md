@@ -54,13 +54,41 @@ When `verify_score.py` flags weak bars (or visual inspection spots a wrong note/
    Supported ops: `delete_note`, `add_note`, `replace_slot`, `set_fret`, `set_duration`, `copy_measure`, `transpose_measure`, `clear_measure`.
 3. Confirm the pitch-exact CQT residual hypotheses (`missing_pitch` / `extra_pitch`) drop and `verify_score.py` stays clean.
 
-## 4. Mandatory Fresh-Context Critic Check
+## 4. Bounded Weirdness & Quality Rubric Pass (`review_score.py`)
 
-Before delivering to the user, perform an independent visual + metric critique (ideally via a fresh-context Verifier subagent given only `manifest.json`, `renders/verification_report.json`, every `renders/<slug>-*.png` page, and any `inspect/` strips):
+Even when `verify_score.py` passes structural legality and audio similarity, extracted scores can still contain musical or engraving weirdness (e.g., sustained-note re-trigger stutters, unforced string hops, fret position whiplash, semitone crunches, isolated octave blips, crowded >4-note guitar chords, or ending stub bars). Run the deterministic rubric pass:
+
+```bash
+tools/.venv/bin/python tools/review_score.py transcriptions/<slug>
+```
+
+### 5-Dimension Scoring Rubric (0–100 pts, 20 pts each)
+
+| Dimension | Max | What it catches |
+| --- | --- | --- |
+| **Pitch & Tonal Sanity** | 20 | Semitone crunches, audio-backed out-of-key spikes, isolated octave blips, out-of-range notes, unresolved low-confidence `?` notes |
+| **Rhythmic & Duration Cleanliness** | 20 | Same-pitch re-trigger stutters, empty interior bars, abrupt density cliffs, chopped ending stubs, excessive MusicXML tie clutter |
+| **Playability & Instrument Idiom** | 20 | Unforced string hops, fret whiplash, crowded chords, wide fret/piano hand spans, accidental monophonic polyphony, >4-limb drum hits |
+| **Structural & Motif Consistency** | 20 | Repeated-section 1-slot beat shifts, high-divergence parallel bars, missing rehearsal section marks on long pieces |
+| **Audio-Score Fidelity** | 20 | Anchored directly to `verification_report.json` (MusicXML/MIDI failures, global `pitch_exact`, flagged bars, top CQT residuals) |
+
+### Anti-Spiral Stop Rules (Do Not Chase 100/100)
+
+`review_score.py` persists pass history by `score_hash` in `manifest.json["review"]` (re-running on an unchanged score does not burn passes) and outputs `stop_gate.should_stop`. **Always obey it:**
+- **Ship threshold:** Stop when `total_score >= 85` with `0 high`-severity findings (or when only `low`-severity notes remain).
+- **Hard pass cap:** At most **2 polish passes** after the baseline review (`--max-passes 2`).
+- **Diminishing-returns cutoff:** Stop immediately if the previous pass gained `< +3.0` rubric points (`--min-gain 3.0`).
+- **Top-K focus:** Fix at most the top 3–5 `high`/`medium` items from `top_actions` per pass via `patch_score.py try-patch`.
+- **Audio truth wins:** If `try-patch` rolls back a weirdness cleanup because it hurts audio `pitch_exact`, keep the original note — it is real music (e.g. an intentional passing tone or voicing), not an artifact.
+
+## 5. Mandatory Fresh-Context Critic Check
+
+Before delivering to the user, perform an independent visual + metric critique (ideally via a fresh-context Verifier subagent given only `manifest.json`, `renders/verification_report.json`, `renders/score_review.json`, every `renders/<slug>-*.png` page, and any `inspect/` strips):
 - Confirm `verify_score.py` reports `musicxml.status == "pass"` and no major MIDI pitch shift.
+- Confirm `review_score.py` has reached `stop_gate.should_stop == true` (either shipped >= 85 or stopped cleanly at budget/diminishing returns).
 - Visually inspect every PNG page for clef readability, realistic TAB frets, beaming (`3+3+3` in `9/8`), tempo, capo header, and rehearsal marks.
 
-## 5. Live Editing via MuseScore MCP (`lenborje/musescore-mcp`)
+## 6. Live Editing via MuseScore MCP (`lenborje/musescore-mcp`)
 
 Once the user opens `score/<slug>.mscz` in MuseScore Studio 4 and starts **Plugins -> MuseScore API Server** (`ws://localhost:8765`):
 - Call connected `musescore` MCP tools or `tools/mscore_mcp_bridge.py` (`ping`, `getScoreMetadata`, `getScoreRange`, `processSequence`, etc.).

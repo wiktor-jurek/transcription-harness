@@ -37,6 +37,7 @@ transcription-harness/
 |   |-- build_score.py              # Multi-layout MusicXML builder (8 layouts, 8th/16th, cross-beat ties, patches)
 |   |-- render_verify.py            # Cross-platform MuseScore 4 CLI renderer (.mscz, PNGs, PDF, MIDI, WAV, --export-xml)
 |   |-- verify_score.py             # Closed-loop MusicXML + MIDI + DTW CQT / 3-band drum verifier
+|   |-- review_score.py             # Weirdness detector, 5-dimension quality rubric (0-100), and anti-spiral stop gate
 |   |-- inspect_measures.py         # Multimodal bundler (original/rendered/A-B WAV + beat frames for flagged bars)
 |   |-- mscore_mcp_bridge.py        # Direct WebSocket/MCP client bridge to MuseScore 4
 |   +-- doctor.py                   # Environment and live WebSocket health check
@@ -68,5 +69,7 @@ flowchart LR
     F --> H["5. Closed-Loop verify_score.py"]
     H -- "Flagged bars" --> I["inspect_measures.py (A/B WAV + Beat Frames)"]
     I --> E
-    H -- "Pass + Critic Review" --> J["6. Optional Live MuseScore MCP (.mscz)"]
+    H --> R["6. Bounded Rubric review_score.py (max 2 passes, stop >= 85 or < +3 pts)"]
+    R -- "Top 3-5 fixes (try-patch)" --> E
+    R -- "stop_gate = true + Critic Review" --> J["7. Optional Live MuseScore MCP (.mscz)"]
 ```

@@ -102,3 +102,18 @@
   - Generalize the harness beyond guitar by introducing an `INSTRUMENT_PROFILES` registry and `DRUM_KIT_MAP` (`tools/music_theory.py`), pluggable extraction backends in `tools/backends.py` (`polyphonic` Basic Pitch + dual-band bass, `monophonic` pYIN F0 contour, `percussion` 3-band drum-kit classifier), 8 MusicXML layouts (`guitar-linked-tab`, `guitar-standard`, `guitar-tab`, `bass-tab`, `bass-staff`, `piano-grand-staff`, `lead-sheet`, `drum-kit`), and instrument-aware verification (`verify_score.py` handles 3-band percussion and high-register wind CQT windows).
   - Add `.agents/skills/extend-harness/SKILL.md` and explicit guidance in `AGENTS.md` encouraging agents to research SOTA open-source tooling (e.g., Transkun, RMVPE, ADTOF, BS-RoFormer), benchmark objectively against `verify_score.py`, and graduate reusable capabilities into `tools/` + `tests/`.
 - **Consequences:** Any instrument dropped into `ingest/` works cleanly out of the box, and every unfamiliar recording becomes an opportunity for the agent to expand the harness permanently.
+
+---
+
+## ADR-011: Bounded Score Weirdness Review Pass & Anti-Spiral Scoring Rubric
+
+- **Status:** Accepted
+- **Decision:**
+  - Add `tools/review_score.py` as a post-verification audit pass that inspects the produced score (patched `quantized_measures.json`, MusicXML, `verification_report.json`, and `manifest.json`) for musical, rhythmic, playability, and structural anomalies ("weird things") that pass hard MusicXML legality checks yet degrade sheet-music quality (e.g., same-pitch re-trigger stutters, unforced string hops, fret position whiplash, semitone crunches, isolated octave blips, crowded chords, empty interior bars, ending stubs, and repeated-section beat shifts).
+  - Score every review on a small, interpretable **5-dimension rubric (20 pts each = 100 pts total)**: Pitch & Tonal Sanity, Rhythmic & Duration Cleanliness, Playability & Instrument Idiom, Structural & Motif Consistency, and Audio-Score Fidelity.
+  - Enforce **anti-spiral stop guardrails** in code and `manifest.json["review"]` (keyed idempotently by `score_hash`):
+    1. Ship immediately once `total_score >= 85` with `0 high`-severity issues (or only `low` notes remain).
+    2. Cap polish iterations at `max_passes = 2` refinement rounds after baseline review.
+    3. Halt on diminishing returns whenever a polish pass gains `< +3.0` rubric points.
+    4. Surface at most `top_k = 5` prioritized actions per pass, and always apply fixes via `patch_score.py try-patch` so audio fidelity remains monotonic.
+- **Consequences:** Catches subtle transcription artifacts across all 8 layouts while making unbounded perfectionist polish loops structurally impossible.
