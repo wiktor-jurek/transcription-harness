@@ -62,6 +62,8 @@ TUNING_SPECS: dict[str, list[tuple[str, int, int]]] = {
     "CGDGAD": [("C", 0, 2), ("G", 0, 2), ("D", 0, 3), ("G", 0, 3), ("A", 0, 3), ("D", 0, 4)],
     "BASS_4": [("E", 0, 1), ("A", 0, 1), ("D", 0, 2), ("G", 0, 2)],
     "UKULELE": [("G", 0, 4), ("C", 0, 4), ("E", 0, 4), ("A", 0, 4)],
+    "GDAE": [("G", 0, 3), ("D", 0, 4), ("A", 0, 4), ("E", 0, 5)],
+    "MANDOLIN": [("G", 0, 3), ("D", 0, 4), ("A", 0, 4), ("E", 0, 5)],
 }
 
 # Standard General MIDI Drum Kit notation mapping (channel 10):
@@ -102,6 +104,11 @@ INSTRUMENT_PROFILES: dict[str, dict[str, object]] = {
         "display_name": "Ukulele", "abbr": "Uke.", "sound": "pluck.ukulele",
         "midi_program": 25, "default_backend": "polyphonic", "default_layout": "guitar-linked-tab",
         "midi_range": (60, 88), "clef": "G", "tuning": "UKULELE",
+    },
+    "mandolin": {
+        "display_name": "Mandolin", "abbr": "Mando.", "sound": "pluck.mandolin",
+        "midi_program": 25, "default_backend": "polyphonic", "default_layout": "guitar-linked-tab",
+        "midi_range": (55, 96), "clef": "G", "tuning": "GDAE",
     },
     "piano": {
         "display_name": "Piano", "abbr": "Pno.", "sound": "keyboard.piano",
@@ -179,8 +186,9 @@ def resolve_instrument_profile(instrument: str) -> tuple[str, dict[str, object]]
         (("bass guitar", "electric bass", "bass"), "bass-guitar"),
         (("piano", "keyboard", "rhodes", "synth", "harp", "accordion"), "piano"),
         (("ukulele", "uke"), "ukulele"),
+        (("mandolin",), "mandolin"),
         (("electric guitar",), "electric-guitar"),
-        (("guitar", "mandolin", "banjo", "bouzouki", "lute"), "acoustic-guitar"),
+        (("guitar", "banjo", "bouzouki", "lute"), "acoustic-guitar"),
         (("vocal", "voice", "sing", "soprano", "alto", "tenor", "baritone"), "voice"),
         (("sax", "clarinet", "oboe"), "saxophone"),
         (("trumpet", "horn", "cornet", "brass"), "trumpet"),

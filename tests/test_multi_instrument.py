@@ -287,3 +287,33 @@ def test_inspect_measures_uses_analysis_audio_source(tmp_path: Path) -> None:
     freqs = np.fft.rfftfreq(len(y_slice), 1.0 / slice_sr)
     peak_hz = float(freqs[int(np.argmax(spectrum))])
     assert abs(peak_hz - 660.0) < 20.0, f"Expected stem audio (~660Hz), got {peak_hz:.1f}Hz"
+
+
+def test_mandolin_profile_gdae_and_simple_meter_half_notes(tmp_path: Path) -> None:
+    key, prof = resolve_instrument_profile("mandolin")
+    assert key == "mandolin"
+    assert prof["tuning"] == "GDAE"
+    assert prof["clef"] == "G"
+
+    # 3/4 measure with a half note on beat 1 (dur_slots=4) + two eighths on beat 3
+    slots = [{"beat_eighth": s + 1, "slot_index": s + 1, "time_sec": s * 0.125, "notes": []} for s in range(6)]
+    slots[0]["notes"] = [{"written_midi": 69, "written_name": "A4", "dur_slots": 4, "amplitude": 0.9, "string": 2, "fret": 0}]
+    slots[4]["notes"] = [{"written_midi": 69, "written_name": "A4", "dur_slots": 1, "amplitude": 0.85, "string": 2, "fret": 0}]
+    slots[5]["notes"] = [{"written_midi": 71, "written_name": "B4", "dur_slots": 1, "amplitude": 0.85, "string": 2, "fret": 2}]
+    qdata = {
+        "analysis": {
+            "instrument": "mandolin", "backend": "polyphonic", "layout": "guitar-linked-tab",
+            "tuning": "GDAE", "meter": "3/4", "subdivision": 8, "capo": 0,
+            "grid": {"quarter_bpm": 240.0, "dotted_quarter_bpm": 240.0, "slot_sec": 0.125, "eighth_sec": 0.125},
+        },
+        "measures": [{"measure": 1, "start_sec": 0.0, "slots": slots}],
+    }
+    tree = build_musicxml(qdata, title="La Basura", composer="Traditional", key_name="G", layout="guitar-linked-tab", instrument="mandolin")
+    out = tmp_path / "mandolin.musicxml"
+    tree.write(out, encoding="utf-8", xml_declaration=True)
+    xml_txt = out.read_text(encoding="utf-8")
+    assert "<clef-octave-change>" not in xml_txt
+    assert "<staff-lines>4</staff-lines>" in xml_txt
+    assert "<type>half</type>" in xml_txt
+    assert "<tie " not in xml_txt
+    assert audit_musicxml(out)["status"] == "pass"

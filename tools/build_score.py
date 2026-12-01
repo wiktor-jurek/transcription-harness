@@ -60,6 +60,8 @@ def _pack_voice_with_ties(
     divisions: int,
     respect_extracted_dur: bool = True,
     allow_ties: bool = True,
+    meter_num: int = 4,
+    meter_den: int = 4,
 ) -> list[dict[str, Any]]:
     """Pack slot arrays into valid rhythmic events respecting beat-group boundaries and ties."""
     n_slots = len(voice_slots)
@@ -89,6 +91,9 @@ def _pack_voice_with_ties(
             raw_spans.append({"kind": "rest", "start": idx, "dur": next_onset - idx, "notes": []})
             idx = next_onset
 
+    # Single-glyph multi-beat durations allowed on beat boundaries in simple meters (half, dotted-half, whole)
+    whole_durs = {2 * divisions, 3 * divisions, 4 * divisions}
+
     events: list[dict[str, Any]] = []
     for sp in raw_spans:
         pos = sp["start"]
@@ -99,7 +104,13 @@ def _pack_voice_with_ties(
             g_start = g_idx * group_size
             g_end = min(n_slots, g_start + group_size)
             room = g_end - pos
-            take = min(rem, room)
+            # In simple meters (3/4, 4/4, 2/4), keep on-beat half / dotted-half / whole notes unsplit
+            # (never crossing the midpoint of a 4/4 bar from beat 2 into beat 3).
+            crosses_44_mid = meter_den == 4 and meter_num == 4 and pos == group_size and (pos + rem) > 2 * group_size
+            if meter_den == 4 and pos == g_start and rem in whole_durs and not crosses_44_mid:
+                take = rem
+            else:
+                take = min(rem, room)
             for chunk_dur, note_type, dotted in split_duration_to_xml(take, divisions=divisions):
                 piece_list.append(
                     {
@@ -196,6 +207,8 @@ def split_voice_events(
             divisions=divisions,
             respect_extracted_dur=not is_drum,
             allow_ties=not is_drum,
+            meter_num=meter_num,
+            meter_den=meter_den,
         ),
         _pack_voice_with_ties(
             v2_slots,
@@ -203,6 +216,8 @@ def split_voice_events(
             divisions=divisions,
             respect_extracted_dur=not is_drum,
             allow_ties=not is_drum,
+            meter_num=meter_num,
+            meter_den=meter_den,
         ),
     )
 
