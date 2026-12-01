@@ -232,6 +232,53 @@ def _beam_level_state(events: list[dict[str, Any]], i: int, max_dur: int) -> str
     return None
 
 
+def _collect_paired_articulations(
+    events: list[dict[str, Any]],
+) -> tuple[dict[tuple[int, int], list[tuple[str, int]]], dict[tuple[int, int], list[tuple[str, int]]]]:
+    """Pair destination-tagged legato/slide articulations with their immediately preceding note in the same voice."""
+    starts: dict[tuple[int, int], list[tuple[str, int]]] = {}
+    stops: dict[tuple[int, int], list[tuple[str, int]]] = {}
+
+    for i, ev in enumerate(events):
+        if i == 0 or ev["kind"] != "chord" or ev["tie_stop"]:
+            continue
+        prev_ev = events[i - 1]
+        if prev_ev["kind"] != "chord" or not prev_ev["notes"]:
+            continue
+
+        span_num = 1
+        for j, note in enumerate(ev["notes"]):
+            art = note.get("articulation")
+            if art not in ("hammer_on", "pull_off", "slide"):
+                continue
+            target_str = note.get("string")
+            prev_j: int | None = None
+            if target_str is not None:
+                for pj, pnote in enumerate(prev_ev["notes"]):
+                    if pnote.get("string") == target_str:
+                        prev_j = pj
+                        break
+            if prev_j is None:
+                prev_j = min(
+                    range(len(prev_ev["notes"])),
+                    key=lambda pj: abs(int(prev_ev["notes"][pj]["written_midi"]) - int(note["written_midi"])),
+                )
+            starts.setdefault((i - 1, prev_j), []).append((art, span_num))
+            stops.setdefault((i, j), []).append((art, span_num))
+            span_num = (span_num % 6) + 1
+
+    return starts, stops
+
+
+_SIMPLE_ARTICULATION_TAGS: dict[str, str] = {
+    "staccato": "staccato",
+    "accent": "accent",
+    "tenuto": "tenuto",
+    "marcato": "strong-accent",
+    "scoop": "scoop",
+}
+
+
 def add_events_to_measure(
     measure_el: ET.Element,
     events: list[dict[str, Any]],
@@ -243,8 +290,9 @@ def add_events_to_measure(
     divisions: int = 2,
     is_percussion: bool = False,
 ) -> None:
-    """Emit MusicXML <note> elements (pitched or unpitched percussion, ties, beaming, TAB tech)."""
+    """Emit MusicXML <note> elements (pitched or unpitched percussion, ties, beaming, TAB tech, articulations)."""
     eighth_divs = divisions // 2
+    pair_starts, pair_stops = ({}, {}) if is_percussion else _collect_paired_articulations(events)
 
     for i, ev in enumerate(events):
         dur = ev["dur"]
@@ -312,18 +360,57 @@ def add_events_to_measure(
                 if beam2:
                     ET.SubElement(n_el, "beam", number="2").text = beam2
 
+            art = None if (is_percussion or ev["tie_stop"]) else note.get("articulation")
+            note_starts = pair_starts.get((i, j), [])
+            note_stops = pair_stops.get((i, j), [])
+            simple_art_tag = _SIMPLE_ARTICULATION_TAGS.get(str(art)) if art else None
+            has_bend = (art == "bend") and include_tab_tech
             has_tied_notations = ev["tie_stop"] or ev["tie_start"]
-            has_tech = include_tab_tech and note.get("string") is not None and note.get("fret") is not None
-            if has_tied_notations or has_tech:
+            has_tech = (
+                (include_tab_tech and note.get("string") is not None and note.get("fret") is not None)
+                or has_bend
+                or (include_tab_tech and any(a in ("hammer_on", "pull_off") for a, _ in [*note_starts, *note_stops]))
+            )
+            has_notations = has_tied_notations or has_tech or bool(note_starts) or bool(note_stops) or bool(simple_art_tag)
+
+            if has_notations:
                 notations = ET.SubElement(n_el, "notations")
                 if ev["tie_stop"]:
                     ET.SubElement(notations, "tied", type="stop")
                 if ev["tie_start"]:
                     ET.SubElement(notations, "tied", type="start")
+                for a_kind, num in note_stops:
+                    if a_kind in ("hammer_on", "pull_off"):
+                        ET.SubElement(notations, "slur", type="stop", number=str(num))
+                    elif a_kind == "slide":
+                        ET.SubElement(notations, "slide", type="stop", number=str(num))
+                for a_kind, num in note_starts:
+                    if a_kind in ("hammer_on", "pull_off"):
+                        ET.SubElement(notations, "slur", type="start", number=str(num))
+                    elif a_kind == "slide":
+                        ET.SubElement(notations, "slide", type="start", **{"line-type": "solid"}, number=str(num))
                 if has_tech:
                     tech = ET.SubElement(notations, "technical")
-                    ET.SubElement(tech, "string").text = str(note["string"])
-                    ET.SubElement(tech, "fret").text = str(note["fret"])
+                    if include_tab_tech and note.get("string") is not None and note.get("fret") is not None:
+                        ET.SubElement(tech, "string").text = str(note["string"])
+                        ET.SubElement(tech, "fret").text = str(note["fret"])
+                    if include_tab_tech:
+                        for a_kind, num in note_stops:
+                            if a_kind == "hammer_on":
+                                ET.SubElement(tech, "hammer-on", type="stop", number=str(num))
+                            elif a_kind == "pull_off":
+                                ET.SubElement(tech, "pull-off", type="stop", number=str(num))
+                        for a_kind, num in note_starts:
+                            if a_kind == "hammer_on":
+                                ET.SubElement(tech, "hammer-on", type="start", number=str(num)).text = "H"
+                            elif a_kind == "pull_off":
+                                ET.SubElement(tech, "pull-off", type="start", number=str(num)).text = "P"
+                    if has_bend:
+                        bend_el = ET.SubElement(tech, "bend")
+                        ET.SubElement(bend_el, "bend-alter").text = str(note.get("bend_alter", 1))
+                if simple_art_tag:
+                    art_el = ET.SubElement(notations, "articulations")
+                    ET.SubElement(art_el, simple_art_tag)
 
 
 def build_musicxml(
@@ -334,6 +421,7 @@ def build_musicxml(
     section_marks: dict[int, str] | None = None,
     layout: str = "guitar-linked-tab",
     instrument: str | None = None,
+    arranger: str = "",
 ) -> ET.ElementTree:
     if layout not in VALID_LAYOUTS:
         raise ValueError(f"Unsupported layout {layout!r}; expected one of {sorted(VALID_LAYOUTS)}")
@@ -367,8 +455,22 @@ def build_musicxml(
     ET.SubElement(work, "work-title").text = title
 
     ident = ET.SubElement(score, "identification")
+    arranger_clean = (arranger or "").strip()
+    composer_clean = (composer or "").strip()
+    if arranger_clean:
+        arr_line = (
+            arranger_clean
+            if arranger_clean.lower().startswith(("arranged by", "arr."))
+            else f"Arranged by {arranger_clean}"
+        )
+        composer_display = f"{composer_clean}\n{arr_line}" if composer_clean else arr_line
+    else:
+        composer_display = composer
     creator = ET.SubElement(ident, "creator", type="composer")
-    creator.text = composer
+    creator.text = composer_display
+    if arranger_clean:
+        arr_el = ET.SubElement(ident, "creator", type="arranger")
+        arr_el.text = arranger_clean
     enc = ET.SubElement(ident, "encoding")
     ET.SubElement(enc, "software").text = "MuseScore Transcription Harness"
 
@@ -433,17 +535,22 @@ def build_musicxml(
             ET.SubElement(time_el, "beats").text = str(meter_num)
             ET.SubElement(time_el, "beat-type").text = str(meter_den)
 
+            clef_spec = str(inst_profile.get("clef", "F-8vb" if layout == "bass-tab" else "G-8vb"))
+            use_8vb = clef_spec.endswith("-8vb")
+
             if layout in ("guitar-linked-tab", "bass-tab"):
                 ET.SubElement(attrs, "staves").text = "2"
                 c1 = ET.SubElement(attrs, "clef", number="1")
                 if layout == "bass-tab":
                     ET.SubElement(c1, "sign").text = "F"
                     ET.SubElement(c1, "line").text = "4"
-                    ET.SubElement(c1, "clef-octave-change").text = "-1"
+                    if use_8vb:
+                        ET.SubElement(c1, "clef-octave-change").text = "-1"
                 else:
                     ET.SubElement(c1, "sign").text = "G"
                     ET.SubElement(c1, "line").text = "2"
-                    ET.SubElement(c1, "clef-octave-change").text = "-1"
+                    if use_8vb:
+                        ET.SubElement(c1, "clef-octave-change").text = "-1"
 
                 c2 = ET.SubElement(attrs, "clef", number="2")
                 ET.SubElement(c2, "sign").text = "TAB"
@@ -465,7 +572,8 @@ def build_musicxml(
                 c1 = ET.SubElement(attrs, "clef", number="1")
                 ET.SubElement(c1, "sign").text = "G"
                 ET.SubElement(c1, "line").text = "2"
-                ET.SubElement(c1, "clef-octave-change").text = "-1"
+                if use_8vb:
+                    ET.SubElement(c1, "clef-octave-change").text = "-1"
 
             elif layout == "guitar-tab":
                 ET.SubElement(attrs, "staves").text = "1"
@@ -596,7 +704,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build MusicXML score from extracted measures (+ patches)")
     parser.add_argument("bundle", help="Path to transcriptions/<slug>")
     parser.add_argument("--title", help="Score title (default: from manifest.json)")
-    parser.add_argument("--composer", help="Composer / arranger (default: from manifest.json)")
+    parser.add_argument("--composer", help="Composer (default: from manifest.json)")
+    parser.add_argument("--arranger", help="Arranger credit, rendered as 'Arranged by ...' (default: from manifest.json)")
     parser.add_argument("--key", help="Written key relative to capo (default: from manifest.json)")
     parser.add_argument("--sections", help="Comma-separated bar:label marks, e.g. 1:A,9:B,17:A'")
     parser.add_argument("--layout", choices=sorted(VALID_LAYOUTS), help="Score layout template")
@@ -632,6 +741,7 @@ def main() -> int:
 
     title = args.title if args.title is not None else (manifest.get("title") or bundle.name)
     composer = args.composer if args.composer is not None else manifest.get("composer", "")
+    arranger = args.arranger if args.arranger is not None else manifest.get("arranger", "")
     key_name = args.key or mus.get("key_written") or "C"
     instrument = args.instrument or mus.get("instrument") or quant_data["analysis"].get("instrument") or "acoustic-guitar"
     layout = args.layout or mus.get("layout") or quant_data["analysis"].get("layout") or "guitar-linked-tab"
@@ -651,6 +761,7 @@ def main() -> int:
             section_marks=sec_marks,
             layout=layout,
             instrument=instrument,
+            arranger=arranger,
         )
     except ValueError as exc:
         emit_error(str(exc), as_json=args.json)
@@ -672,6 +783,7 @@ def main() -> int:
 
     manifest["title"] = title
     manifest["composer"] = composer
+    manifest["arranger"] = arranger
     mus["instrument"] = instrument
     mus["key_written"] = key_name
     mus["layout"] = layout
@@ -680,7 +792,7 @@ def main() -> int:
     manifest["artifacts"]["musicxml"] = f"score/{bundle.name}.musicxml"
     manifest["artifacts"]["score_view_patched"] = "score/score_view.txt"
     stage_inputs = [quant_path] + ([patches_path] if patches_path.exists() and not args.no_patches else [])
-    stage_params = {"title": title, "composer": composer, "key": key_name, "layout": layout, "instrument": instrument, "sections": sec_str_map}
+    stage_params = {"title": title, "composer": composer, "arranger": arranger, "key": key_name, "layout": layout, "instrument": instrument, "sections": sec_str_map}
     record_stage(manifest, "build_score", compute_stage_hash(stage_inputs, stage_params), stage_params)
     save_manifest(bundle, manifest)
 
