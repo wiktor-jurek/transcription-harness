@@ -73,12 +73,19 @@ def compute_stage_hash(paths: list[Path], params: dict[str, Any]) -> str:
     return h.hexdigest()[:16]
 
 
-def default_manifest(slug: str, title: str = "", composer: str = "", source_file: str = "") -> dict[str, Any]:
+def default_manifest(
+    slug: str,
+    title: str = "",
+    composer: str = "",
+    source_file: str = "",
+    arranger: str = "",
+) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "slug": slug,
         "title": title or slug.replace("-", " ").title(),
         "composer": composer,
+        "arranger": arranger,
         "source_file": source_file,
         "media": {},
         "musical": {
@@ -290,6 +297,7 @@ def render_intake_md(manifest: dict[str, Any], probe_text: str = "") -> str:
         f"- **Source File:** `{manifest.get('source_file', '')}`",
         f"- **Title:** {manifest.get('title') or '(fill in)'}",
         f"- **Composer / Artist:** {manifest.get('composer') or '(fill in)'}",
+        *([f"- **Arranger:** {manifest['arranger']}"] if manifest.get("arranger") else []),
         f"- **Instrumentation:** {mus.get('instrument', 'acoustic-guitar')}",
         f"- **Mix Type:** `{mus.get('mix_type', 'solo')}` *(use `solo` to skip Demucs)*",
         f"- **Meter:** `{mus.get('meter', '4/4')}`",
