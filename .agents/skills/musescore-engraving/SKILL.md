@@ -17,7 +17,7 @@ tools/.venv/bin/python tools/build_score.py transcriptions/<slug> \
   --sections "1:A,9:B,17:A'"
 ```
 
-Supported `--layout` values: `guitar-linked-tab` (default), `guitar-standard`, `guitar-tab`, `piano-grand-staff`, `lead-sheet`.
+Supported `--layout` values: `guitar-linked-tab` (default), `guitar-standard`, `guitar-tab`, `bass-tab`, `bass-staff`, `piano-grand-staff`, `lead-sheet`, `drum-kit`.
 
 ## 2. Render & Run Closed-Loop Verification
 
@@ -51,7 +51,7 @@ When `verify_score.py` flags weak bars (or visual inspection spots a wrong note/
    tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> try-patch --patch \
      '{"op":"add_note","measure":1,"slot":1,"pitch":"F#2","dur_slots":3}'
    ```
-   Supported ops: `delete_note`, `add_note`, `replace_slot`, `set_fret`, `set_duration`, `copy_measure`, `transpose_measure`, `clear_measure`.
+   Supported ops: `delete_note`, `add_note`, `replace_slot`, `set_fret`, `set_duration`, `set_articulation`, `shift_measure`, `copy_measure`, `transpose_measure`, `clear_measure`, `insert_measure`, `delete_measure`.
 3. Confirm the pitch-exact CQT residual hypotheses (`missing_pitch` / `extra_pitch`) drop and `verify_score.py` stays clean.
 
 ## 4. Bounded Weirdness & Quality Rubric Pass (`review_score.py`)
