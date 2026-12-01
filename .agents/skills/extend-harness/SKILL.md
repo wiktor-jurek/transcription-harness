@@ -9,8 +9,6 @@ The built-in tools in `tools/` (`polyphonic` Basic Pitch, `monophonic` pYIN, `pe
 
 Whenever a user drops in a challenging or unfamiliar recording — e.g., an Irish tin whistle with rapid cuts/rolls, a jazz drum kit with ghost notes and brushes, virtuosic classical piano, a vocal harmony arrangement, transposing brass, microtonal music, or a dense band mix — **you are explicitly encouraged to research, ideate, and expand the harness** so it does the job properly and becomes permanently better for future pieces.
 
----
-
 ## 1. When to Pause and Research Better Tooling
 
 Stop and evaluate external or custom tooling BEFORE forcing a suboptimal built-in tool when:

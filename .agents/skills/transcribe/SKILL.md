@@ -14,8 +14,6 @@ This workflow composes five specialized skills under `.agents/skills/`:
 4. [`musescore-engraving`](../musescore-engraving/SKILL.md) - Multi-layout MusicXML, non-destructive patches + monotonic `try-patch`, closed-loop audio/MIDI/XML verification, and live MCP refinement
 5. [`extend-harness`](../extend-harness/SKILL.md) - Research specialized SOTA tooling and expand the harness cleanly whenever the piece calls for it
 
----
-
 ## Stage 0 - Preflight Check
 
 Check if `tools/.venv/bin/python` exists:
