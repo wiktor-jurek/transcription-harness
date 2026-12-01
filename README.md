@@ -6,17 +6,17 @@ The project started after watching Google Cloud Tech's [Can Gemini transcribe a 
 
 ## Example
 
-The clip below shows a closed-loop run on a public-domain DADGAD arrangement of Scarborough Fair (3/4). `verify_score.py` catches a wrong note on beat 2 of bar 3, `try-patch` rolls back a guess that lowers audio similarity, accepts the fix with hammer-on and pull-off markings, and renders Standard + TAB output through MuseScore 4.
+The example below comes straight from [the 4:26 mark](https://www.youtube.com/watch?v=UnkUpqNv-10&t=266s) of the Google Cloud Tech video that kicked off this project, where Gabe Weiss plays the traditional Galician waltz *La Basura* (3/4, G major) on mandolin. `review_score.py` spots a 1-slot beat shift between the `B` and `B'` sections, `try-patch` rolls back a wrong-note trial that hurts audio similarity (`0.849 -> 0.693`), accepts the verified alignment fix (`0.898 -> 0.913` pitch-exact CQT, `0.966` chroma, `98.5/100` rubric), and renders Standard + GDAE mandolin TAB through MuseScore 4.
 
 <p align="center">
-  <img src="docs/assets/closed-loop-demo.gif" alt="Closed-loop verification catching a flagged bar, rolling back a bad guess, and accepting the verified patch" width="760" />
+  <img src="docs/assets/closed-loop-demo.gif" alt="Closed-loop verification on La Basura catching a section shift, rolling back a bad trial, and accepting the verified patch" width="760" />
 </p>
 
 <details>
-<summary>Full rendered MuseScore 4 page (Standard + DADGAD TAB, 3/4)</summary>
+<summary>Full rendered MuseScore 4 page (La Basura, Mandolin Standard + GDAE TAB, 3/4)</summary>
 
 <p align="center">
-  <img src="docs/assets/sample-score-page1.png" alt="MuseScore 4 rendered output of Scarborough Fair in DADGAD tuning" width="760" />
+  <img src="docs/assets/sample-score-page1.png" alt="MuseScore 4 rendered output of La Basura for mandolin in GDAE tuning" width="760" />
 </p>
 
 </details>
@@ -24,12 +24,14 @@ The clip below shows a closed-loop run on a public-domain DADGAD arrangement of 
 Rather than reading thousands of lines of raw JSON, the agent works from a one-line-per-bar text view (`score_view.txt`) and tests bar edits with `patch_score.py try-patch`:
 
 ```text
-# Score View | 3/4 | DADGAD | q=120.0 BPM | 1/8 grid | 16 bars
-M01 @ 0.00s [A] | D2(6:0)/6+D3(4:0)/4+D4(1:0)/4 . | . . | D4(1:0)/2 .
-M02 @ 1.50s     | A2(5:0)/6+A4(1:7)/2 . | A4(1:7)/2 . | A4(1:7)/2 .
-M03 @ 3.00s     | C3(5:3)/6+E4(1:2)/2 . | F4(1:3)h* E4(1:2)p* | D4(1:0)/2 .
+# Score View | 3/4 | GDAE | q=242.91 BPM | 1/8 grid | 24 bars
+M01 @ 0.03s [A]  | D5(2:5)/2* . | C5(2:3)/2* . | B4(2:2)/2* .
+M02 @ 0.81s      | A4(2:0)/4* . | . . | A4(2:0)* B4(2:2)*
+M03 @ 1.56s      | C5(2:3)/2* . | B4(2:2)/2* . | A4(2:0)/2* .
 ...
-M16 @22.50s     | D2(6:0)/6+A2(5:0)/6+D3(4:0)/6+A3(2:0)/6+D4(1:0)/6 . | . . | . .
+M09 @ 5.94s [B]  | D5(2:5)/2* . | B4(2:2)/2* . | C5(2:3)/2* .
+M10 @ 6.68s      | D5(2:5)/4* . | . . | D5(2:5)/2* .
+M11 @ 7.42s      | E5(1:0)/2* . | C5(2:3)/2* . | E5(1:0)/2* .
 ```
 
 On every build, `verify_score.py` checks MusicXML legality (measure beat sums, duration types, treble-8vb/TAB octave rules, fret bounds, chord spans), rendered vs. extracted MIDI alignment, and DTW-aligned audio similarity (chroma, bass register, onsets, and 60-bin pitch-exact CQT residuals) against the original WAV.
