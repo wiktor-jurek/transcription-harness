@@ -91,7 +91,10 @@ def main() -> int:
     inspect_dir = bundle / "inspect"
     inspect_dir.mkdir(parents=True, exist_ok=True)
 
-    orig_wav = bundle / "audio" / "full_44k_mono.wav"
+    audio_rel = quant_data.get("analysis", {}).get("audio_source", "audio/full_44k_mono.wav")
+    orig_wav = (bundle / audio_rel) if not Path(audio_rel).is_absolute() else Path(audio_rel)
+    if not orig_wav.exists():
+        orig_wav = bundle / "audio" / "full_44k_mono.wav"
     ren_wav = bundle / "renders" / f"{bundle.name}_rendered.wav"
     try:
         video_path: Path | None = find_video(bundle, manifest)
