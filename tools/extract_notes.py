@@ -31,7 +31,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from backends import extract_monophonic, extract_percussion, extract_polyphonic
+from backends import BACKENDS, run_backend
 from manifest import (
     VALID_BACKENDS,
     compute_stage_hash,
@@ -710,7 +710,7 @@ def main() -> int:
     parser.add_argument("--audio", help="Specific WAV path (overrides --stem and default mono WAV)")
     parser.add_argument("--stem", help="Demucs stem name to transcribe (e.g. other, vocals, bass, drums)")
     parser.add_argument("--instrument", help="Instrument name (e.g. acoustic-guitar, tin-whistle, piano, drum-kit, fiddle, voice)")
-    parser.add_argument("--backend", choices=sorted(VALID_BACKENDS), help="Extraction backend: auto, polyphonic, monophonic, percussion")
+    parser.add_argument("--backend", choices=sorted(VALID_BACKENDS | set(BACKENDS.keys())), help="Extraction backend: auto, polyphonic, monophonic, percussion, or registered custom backend")
     parser.add_argument("--meter", help="Meter as NUM/DEN (default: from manifest.json or 4/4)")
     parser.add_argument("--tuning", help=f"String tuning name ({', '.join(sorted(TUNINGS))}) or pitches 'D2,A2,...'")
     parser.add_argument("--capo", type=int, help="Capo fret (default: from manifest.json or 0)")
@@ -799,37 +799,25 @@ def main() -> int:
                 f"({midi_to_name(min_sounding_midi)}..{midi_to_name(max_sounding_midi)}), grid=1/{subdivision}"
             )
 
-    if backend == "percussion":
-        raw_notes, midi_data, b_stats = extract_percussion(y_analysis, sr)
-    elif backend == "monophonic":
-        raw_notes, midi_data, b_stats = extract_monophonic(
-            y_analysis,
-            sr,
-            min_sounding_midi=min_sounding_midi,
-            max_sounding_midi=max_sounding_midi,
-            capo=capo,
-            min_note_ms=min(args.min_note_ms, 45.0),
-            midi_program=int(inst_profile.get("midi_program", 79)),
-            compute_cqt_fn=compute_cqt_confidences,
-        )
-    else:
-        raw_notes, midi_data, b_stats = extract_polyphonic(
-            analysis_wav,
-            y_analysis,
-            sr,
-            min_sounding_midi=min_sounding_midi,
-            max_sounding_midi=max_sounding_midi,
-            capo=capo,
-            is_guitar_layout=is_fretted_layout,
-            open_strings=open_strings,
-            max_fret=max_fret,
-            onset_threshold=args.onset_threshold,
-            frame_threshold=args.frame_threshold,
-            min_note_ms=args.min_note_ms,
-            dual_band=not args.no_dual_band,
-            compute_cqt_fn=compute_cqt_confidences,
-            dual_band_fn=run_dual_band_bass_pass,
-        )
+    raw_notes, midi_data, b_stats = run_backend(
+        backend,
+        analysis_wav=analysis_wav,
+        y_analysis=y_analysis,
+        sr=sr,
+        min_sounding_midi=min_sounding_midi,
+        max_sounding_midi=max_sounding_midi,
+        capo=capo,
+        is_guitar_layout=is_fretted_layout,
+        open_strings=open_strings,
+        max_fret=max_fret,
+        onset_threshold=args.onset_threshold,
+        frame_threshold=args.frame_threshold,
+        min_note_ms=min(args.min_note_ms, 45.0) if backend == "monophonic" else args.min_note_ms,
+        midi_program=int(inst_profile.get("midi_program", 79)),
+        dual_band=not args.no_dual_band,
+        compute_cqt_fn=compute_cqt_confidences,
+        dual_band_fn=run_dual_band_bass_pass,
+    )
 
     overtones_dropped = int(b_stats.get("overtones_suppressed", 0))
     bass_added = int(b_stats.get("bass_pass_added", 0))

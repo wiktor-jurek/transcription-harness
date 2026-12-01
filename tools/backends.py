@@ -18,11 +18,12 @@ returning `(raw_notes, pretty_midi_obj, backend_stats)`.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import librosa
 import numpy as np
@@ -408,8 +409,32 @@ def extract_percussion(
     return raw_notes, midi_data, {"backend": "percussion", "overtones_suppressed": 0, "bass_pass_added": 0}
 
 
-BACKENDS = {
+BACKENDS: dict[str, Callable[..., tuple[list[dict[str, Any]], pretty_midi.PrettyMIDI, dict[str, Any]]]] = {
     "polyphonic": extract_polyphonic,
     "monophonic": extract_monophonic,
     "percussion": extract_percussion,
 }
+
+
+def register_backend(
+    name: str,
+    fn: Callable[..., tuple[list[dict[str, Any]], pretty_midi.PrettyMIDI, dict[str, Any]]],
+) -> None:
+    """Register a custom extraction backend into BACKENDS for automatic dispatch."""
+    BACKENDS[name] = fn
+
+
+def run_backend(
+    backend_name: str,
+    **context: Any,
+) -> tuple[list[dict[str, Any]], pretty_midi.PrettyMIDI, dict[str, Any]]:
+    """Dispatch extraction through BACKENDS, forwarding only the kwargs each backend accepts."""
+    if backend_name not in BACKENDS:
+        raise ValueError(f"Unknown extraction backend {backend_name!r}; registered: {sorted(BACKENDS)}")
+    fn = BACKENDS[backend_name]
+    sig = inspect.signature(fn)
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_var_kw:
+        return fn(**context)
+    filtered = {k: v for k, v in context.items() if k in sig.parameters}
+    return fn(**filtered)
