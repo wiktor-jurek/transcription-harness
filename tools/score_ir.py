@@ -111,6 +111,12 @@ def apply_patches(
     capo = int(analysis.get("capo", 0))
     subdivision = int(analysis.get("subdivision", 8))
     _, _, open_strings = resolve_tuning(analysis.get("tuning", "EADGBE"))
+    def _reindex_measures() -> dict[int, dict[str, Any]]:
+        for new_idx, m_obj in enumerate(data["measures"], start=1):
+            m_obj["measure"] = new_idx
+        analysis["estimated_measures"] = len(data["measures"])
+        return {int(m["measure"]): m for m in data["measures"]}
+
     measures_by_num = {int(m["measure"]): m for m in data["measures"]}
     log: list[dict[str, Any]] = []
 
@@ -132,10 +138,83 @@ def apply_patches(
             log.append(entry)
             continue
 
+        if op == "insert_measure":
+            if not data["measures"]:
+                entry["warning"] = "Cannot insert measure into an empty score"
+                log.append(entry)
+                continue
+            ref_m = data["measures"][0]
+            bar_slots = len(ref_m["slots"])
+            slot_sec = float(analysis.get("grid", {}).get("slot_sec", analysis.get("grid", {}).get("eighth_sec", 0.2)))
+            if "before_measure" in patch:
+                pos = max(0, min(len(data["measures"]), int(patch["before_measure"]) - 1))
+            elif "after_measure" in patch:
+                pos = max(0, min(len(data["measures"]), int(patch["after_measure"])))
+            else:
+                pos = len(data["measures"])
+            if pos > 0:
+                prev_m = data["measures"][pos - 1]
+                start_sec = round(float(prev_m.get("start_sec", 0.0)) + bar_slots * slot_sec, 3)
+            else:
+                start_sec = round(float(data["measures"][0].get("start_sec", 0.0)), 3)
+            new_slots = [
+                {
+                    "beat_eighth": s + 1,
+                    "slot_index": s + 1,
+                    "time_sec": round(start_sec + s * slot_sec, 3),
+                    "notes": [],
+                }
+                for s in range(bar_slots)
+            ]
+            data["measures"].insert(pos, {"measure": pos + 1, "start_sec": start_sec, "slots": new_slots})
+            measures_by_num = _reindex_measures()
+            entry["applied"] = True
+            entry["inserted_at"] = pos + 1
+            log.append(entry)
+            continue
+
         m_num = int(patch.get("measure", 0))
         measure = measures_by_num.get(m_num)
         if not measure:
             entry["warning"] = f"Measure {m_num} not found"
+            log.append(entry)
+            continue
+
+        if op == "delete_measure":
+            if len(data["measures"]) <= 1:
+                entry["warning"] = "Cannot delete the only remaining measure"
+            else:
+                data["measures"] = [m for m in data["measures"] if int(m["measure"]) != m_num]
+                measures_by_num = _reindex_measures()
+                entry["applied"] = True
+            log.append(entry)
+            continue
+
+        if op == "shift_measure":
+            shift = int(patch.get("slots", patch.get("shift", 0)))
+            n_slots = len(measure["slots"])
+            if shift == 0:
+                entry["warning"] = "shift_measure requires non-zero 'slots'"
+            else:
+                old_lists = [copy.deepcopy(sl["notes"]) for sl in measure["slots"]]
+                new_lists: list[list[dict[str, Any]]] = [[] for _ in range(n_slots)]
+                moved = 0
+                dropped = 0
+                for s_i, notes in enumerate(old_lists):
+                    dst_i = s_i + shift
+                    if 0 <= dst_i < n_slots:
+                        for n in notes:
+                            n["patched"] = True
+                        new_lists[dst_i] = notes
+                        moved += len(notes)
+                    else:
+                        dropped += len(notes)
+                for sl, notes in zip(measure["slots"], new_lists):
+                    sl["notes"] = notes
+                entry["applied"] = moved > 0 or dropped > 0
+                entry["notes_moved"] = moved
+                if dropped:
+                    entry["notes_dropped"] = dropped
             log.append(entry)
             continue
 
@@ -232,6 +311,20 @@ def apply_patches(
                     n["patched"] = True
                     matched += 1
             entry["applied"] = matched > 0
+        elif op == "set_articulation":
+            target_midi = _parse_pitch_value(patch["pitch"]) if "pitch" in patch else None
+            art_val = patch.get("articulation")
+            matched = 0
+            for n in sl["notes"]:
+                if target_midi is None or n["written_midi"] == target_midi:
+                    n["articulation"] = art_val
+                    if "bend_alter" in patch:
+                        n["bend_alter"] = patch["bend_alter"]
+                    n["patched"] = True
+                    matched += 1
+            entry["applied"] = matched > 0
+            if not matched:
+                entry["warning"] = f"No matching note found in M{m_num} slot {slot_num}"
         else:
             entry["warning"] = f"Unknown patch op: {op!r}"
 
@@ -248,7 +341,19 @@ def format_note_token(n: dict[str, Any]) -> str:
     coord = f"({s}:{f})" if s is not None and f is not None else ""
     dur_tag = f"/{dur}" if dur > 1 else ""
     art = n.get("articulation")
-    art_tag = "~" if art == "slide_or_bend" else ("h" if art == "hammer_on" else ("p" if art == "pull_off" else ""))
+    art_map = {
+        "slide_or_bend": "~",
+        "hammer_on": "h",
+        "pull_off": "p",
+        "slide": "/",
+        "bend": "^",
+        "accent": ">",
+        "staccato": "'",
+        "tenuto": "_",
+        "marcato": "!",
+        "scoop": "s",
+    }
+    art_tag = art_map.get(str(art), "") if art else ""
     conf_tag = "?k" if n.get("out_of_key") else ("?" if n.get("low_confidence") else "")
     patch_tag = "*" if n.get("patched") else ""
     return f"{name}{coord}{dur_tag}{art_tag}{conf_tag}{patch_tag}"

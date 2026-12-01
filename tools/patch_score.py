@@ -7,8 +7,10 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +77,31 @@ def _run_rebuild_and_verify(bundle: Path) -> tuple[bool, dict[str, Any]]:
         if res.returncode != 0 and script != "verify_score.py":
             return False, {"error": f"{script} failed: {res.stderr[-400:] or res.stdout[-400:]}"}
     return True, _load_verification_report(bundle)
+
+
+def _snapshot_bundle_state(bundle: Path, snap_root: Path) -> None:
+    """Copy score/, renders/, and manifest.json into snap_root for instant rollback."""
+    for rel in ("score", "renders"):
+        src_dir = bundle / rel
+        if src_dir.exists():
+            shutil.copytree(src_dir, snap_root / rel, dirs_exist_ok=True)
+    m_path = bundle / "manifest.json"
+    if m_path.exists():
+        shutil.copy2(m_path, snap_root / "manifest.json")
+
+
+def _restore_bundle_state(bundle: Path, snap_root: Path) -> None:
+    """Restore score/, renders/, and manifest.json from a prior snapshot."""
+    for rel in ("score", "renders"):
+        dst_dir = bundle / rel
+        snap_dir = snap_root / rel
+        if dst_dir.exists():
+            shutil.rmtree(dst_dir)
+        if snap_dir.exists():
+            shutil.copytree(snap_dir, dst_dir)
+    snap_manifest = snap_root / "manifest.json"
+    if snap_manifest.exists():
+        shutil.copy2(snap_manifest, bundle / "manifest.json")
 
 
 def _extract_scores(report: dict[str, Any], affected_bars: set[int]) -> dict[str, float]:
@@ -265,40 +292,34 @@ def main() -> int:
                 return 1
         base_scores = _extract_scores(base_report, affected)
 
-        # Snapshot prior patches.json for clean rollback
+        # Snapshot score/, renders/, and manifest.json so rollback is instant (no 2nd MuseScore render)
         orig_doc = load_patches(bundle)
-        had_patches_file = (bundle / "score" / "patches.json").exists()
         cand_doc = {"version": orig_doc.get("version", 1), "patches": [*orig_doc["patches"], *new_ops]}
-        save_patches(bundle, cand_doc)
+        with tempfile.TemporaryDirectory(prefix="t3_patch_snap_") as snap_tmp:
+            snap_root = Path(snap_tmp)
+            _snapshot_bundle_state(bundle, snap_root)
+            save_patches(bundle, cand_doc)
 
-        ok, new_report = _run_rebuild_and_verify(bundle)
-        if not ok:
-            # Roll back immediately
-            if had_patches_file:
-                save_patches(bundle, orig_doc)
+            ok, new_report = _run_rebuild_and_verify(bundle)
+            if not ok:
+                _restore_bundle_state(bundle, snap_root)
+                emit_error(f"Candidate patch broke build/render: {new_report.get('error')}", as_json=args.json)
+                return 1
+
+            new_scores = _extract_scores(new_report, affected)
+            xml_ok = new_report.get("musicxml", {}).get("status") != "fail"
+            aff_delta = round(new_scores["affected_pitch_exact"] - base_scores["affected_pitch_exact"], 4)
+            glob_delta = round(new_scores["global_pitch_exact"] - base_scores["global_pitch_exact"], 4)
+
+            accepted = args.force_keep or (xml_ok and aff_delta >= args.min_gain and glob_delta >= -0.003)
+            rolled_back = False
+            if not accepted:
+                _restore_bundle_state(bundle, snap_root)
+                rolled_back = True
             else:
-                (bundle / "score" / "patches.json").unlink(missing_ok=True)
-            _run_rebuild_and_verify(bundle)
-            emit_error(f"Candidate patch broke build/render: {new_report.get('error')}", as_json=args.json)
-            return 1
-
-        new_scores = _extract_scores(new_report, affected)
-        xml_ok = new_report.get("musicxml", {}).get("status") != "fail"
-        aff_delta = round(new_scores["affected_pitch_exact"] - base_scores["affected_pitch_exact"], 4)
-        glob_delta = round(new_scores["global_pitch_exact"] - base_scores["global_pitch_exact"], 4)
-
-        accepted = args.force_keep or (xml_ok and aff_delta >= args.min_gain and glob_delta >= -0.003)
-        rolled_back = False
-        if not accepted:
-            if had_patches_file:
-                save_patches(bundle, orig_doc)
-            else:
-                (bundle / "score" / "patches.json").unlink(missing_ok=True)
-            _run_rebuild_and_verify(bundle)
-            rolled_back = True
-        else:
-            manifest["artifacts"]["patches"] = "score/patches.json"
-            save_manifest(bundle, manifest)
+                fresh_manifest = load_manifest(bundle)
+                fresh_manifest["artifacts"]["patches"] = "score/patches.json"
+                save_manifest(bundle, fresh_manifest)
 
         payload = {
             "status": "accepted" if accepted else "rolled_back",
