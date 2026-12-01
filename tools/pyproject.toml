@@ -1,6 +1,6 @@
 [project]
 name = "musescore-transcription-harness"
-version = "1.0.0"
+version = "1.1.0"
 description = "Audio/video transcription harness for MuseScore Studio 4"
 requires-python = ">=3.10,<3.12"
 dependencies = [

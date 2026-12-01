@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.0](https://github.com/wiktor-jurek/transcription-harness/compare/v1.0.0...v1.1.0) (2026-12-01)
+
+
+### Features
+
+* **mandolin:** add GDAE mandolin profile and clean simple-meter half-note engraving ([64765a8](https://github.com/wiktor-jurek/transcription-harness/commit/64765a842575c60251640e8b46a7c85f0df1a867))
+
+
+### Documentation
+
+* **readme:** use real La Basura mandolin transcription as example ([43010c3](https://github.com/wiktor-jurek/transcription-harness/commit/43010c37a2af87a3407dd91e5e9a0fc577a6c955))
+
 ## [1.0.0](https://github.com/wiktor-jurek/transcription-harness/compare/v0.1.0...v1.0.0) (2026-12-01)
 
 
