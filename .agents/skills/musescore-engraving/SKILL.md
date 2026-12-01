@@ -1,0 +1,73 @@
+---
+name: musescore-engraving
+description: Build multi-layout MusicXML scores, apply non-destructive patches, render via MuseScore 4 CLI, run closed-loop audio/MIDI/XML verification, inspect flagged bars multimodally, and refine live via MuseScore MCP.
+---
+
+# MuseScore Engraving, Verification & Live MCP Skill
+
+Use this skill to turn extracted measures into a verified MuseScore Studio 4 score (`.mscz`, `.musicxml`, `.pdf`, PNG renders, MIDI, WAV), apply surgical musical fixes, and optionally refine live via MuseScore MCP.
+
+## 1. Seed MusicXML (Hybrid Workflow)
+
+Always seed structurally valid MusicXML first (`build_score.py` handles custom tunings, treble-8vb + TAB octave alignment, Capo playback transposition, 8th/16th subdivisions, compound beaming, cross-beat ties, and `score/patches.json` merging):
+
+```bash
+# Reads title, composer, key, layout, and sections from manifest.json (flags override)
+tools/.venv/bin/python tools/build_score.py transcriptions/<slug> \
+  --sections "1:A,9:B,17:A'"
+```
+
+Supported `--layout` values: `guitar-linked-tab` (default), `guitar-standard`, `guitar-tab`, `piano-grand-staff`, `lead-sheet`.
+
+## 2. Render & Run Closed-Loop Verification
+
+```bash
+# Produces .mscz, 150-DPI PNG pages, .pdf, _rendered.mid, and _rendered.wav
+tools/.venv/bin/python tools/render_verify.py transcriptions/<slug>
+
+# Deterministic closed-loop verification gate (MusicXML + MIDI + per-bar audio chroma roundtrip)
+tools/.venv/bin/python tools/verify_score.py transcriptions/<slug>
+```
+
+`verify_score.py` writes `renders/verification_report.json` and checks:
+1. **MusicXML structural invariants:** exact measure beat sums, valid note types, guitar treble-8vb/TAB/capo invariants, fret bounds, chord spans `<= 5`, no duplicate strings.
+2. **MIDI alignment:** sounding pitch range, duration ratio, pitch-class cosine similarity vs `basic_pitch.mid`.
+3. **Audio roundtrip (per measure):** aligns `renders/<slug>_rendered.wav` to `audio/full_44k_mono.wav` and computes measure-by-measure CQT chroma, bass-register, and onset similarity, flagging the exact lowest-scoring bars.
+
+## 3. Targeted Multimodal Inspection & Non-Destructive Patching
+
+When `verify_score.py` flags weak bars (or visual inspection spots a wrong note/fingering):
+
+1. **Bundle audio slices + full-res frames for flagged bars:**
+   ```bash
+   tools/.venv/bin/python tools/inspect_measures.py transcriptions/<slug> --flagged
+   ```
+   This outputs per-measure original/rendered/A-B WAV clips (`inspect/mXX_ab.wav`), 3-beat full-res video strips (`inspect/mXX_strip.jpg`), and local Score IR context.
+2. **Apply surgical non-destructive patches & verify monotonically** (stored in `score/patches.json`, preserved across re-builds):
+   ```bash
+   tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> view --measures 1-8
+   tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> diff-sections
+   # Monotonic hill-climbing trial: rebuilds, re-renders, re-verifies, and auto-rolls back if pitch_exact regresses!
+   tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> try-patch --patch \
+     '{"op":"add_note","measure":1,"slot":1,"pitch":"F#2","dur_slots":3}'
+   ```
+   Supported ops: `delete_note`, `add_note`, `replace_slot`, `set_fret`, `set_duration`, `copy_measure`, `transpose_measure`, `clear_measure`.
+3. Confirm the pitch-exact CQT residual hypotheses (`missing_pitch` / `extra_pitch`) drop and `verify_score.py` stays clean.
+
+## 4. Mandatory Fresh-Context Critic Check
+
+Before delivering to the user, perform an independent visual + metric critique (ideally via a fresh-context Verifier subagent given only `manifest.json`, `renders/verification_report.json`, every `renders/<slug>-*.png` page, and any `inspect/` strips):
+- Confirm `verify_score.py` reports `musicxml.status == "pass"` and no major MIDI pitch shift.
+- Visually inspect every PNG page for clef readability, realistic TAB frets, beaming (`3+3+3` in `9/8`), tempo, capo header, and rehearsal marks.
+
+## 5. Live Editing via MuseScore MCP (`lenborje/musescore-mcp`)
+
+Once the user opens `score/<slug>.mscz` in MuseScore Studio 4 and starts **Plugins -> MuseScore API Server** (`ws://localhost:8765`):
+- Call connected `musescore` MCP tools or `tools/mscore_mcp_bridge.py` (`ping`, `getScoreMetadata`, `getScoreRange`, `processSequence`, etc.).
+- **Source-of-truth handoff boundary:** Once live GUI edits begin, `.mscz` is the source of truth. Run:
+  ```bash
+  tools/.venv/bin/python tools/render_verify.py transcriptions/<slug> \
+    --input transcriptions/<slug>/score/<slug>.mscz \
+    --export-xml
+  ```
+  This re-renders PNG/MIDI/WAV, exports synced `.musicxml`, and marks `live_mcp.source_of_truth = "mscz"` in `manifest.json` so `build_score.py` won't accidentally overwrite live GUI edits without `--force`.
