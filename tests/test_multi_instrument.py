@@ -12,7 +12,7 @@ TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from backends import extract_monophonic, extract_percussion
+from backends import BACKENDS, extract_monophonic, extract_percussion, register_backend, run_backend
 from build_score import build_musicxml
 from music_theory import resolve_instrument_profile
 from verify_score import audit_audio_roundtrip, audit_musicxml
@@ -184,3 +184,106 @@ def test_bass_tab_layout_valid(tmp_path: Path) -> None:
     xml_txt = out.read_text(encoding="utf-8")
     assert "<staff-lines>4</staff-lines>" in xml_txt
     assert audit_musicxml(out)["status"] == "pass"
+
+
+def test_ukulele_linked_tab_omits_8vb_octave_change(tmp_path: Path) -> None:
+    slots = [{"beat_eighth": s + 1, "slot_index": s + 1, "time_sec": s * 0.25, "notes": []} for s in range(8)]
+    slots[0]["notes"] = [{"written_midi": 69, "written_name": "A4", "dur_slots": 2, "amplitude": 0.9, "string": 1, "fret": 0}]
+    slots[2]["notes"] = [{"written_midi": 64, "written_name": "E4", "dur_slots": 2, "amplitude": 0.9, "string": 2, "fret": 0}]
+    qdata = {
+        "analysis": {
+            "instrument": "ukulele", "backend": "polyphonic", "layout": "guitar-linked-tab",
+            "tuning": "UKULELE", "meter": "4/4", "subdivision": 8, "capo": 0,
+            "grid": {"quarter_bpm": 120.0, "dotted_quarter_bpm": 120.0, "slot_sec": 0.25, "eighth_sec": 0.25},
+        },
+        "measures": [{"measure": 1, "start_sec": 0.0, "slots": slots}],
+    }
+    tree = build_musicxml(qdata, title="Uke Test", composer="", key_name="C", layout="guitar-linked-tab", instrument="ukulele")
+    out = tmp_path / "uke.musicxml"
+    tree.write(out, encoding="utf-8", xml_declaration=True)
+    xml_txt = out.read_text(encoding="utf-8")
+    assert "<clef-octave-change>" not in xml_txt
+    assert "<staff-lines>4</staff-lines>" in xml_txt
+    assert audit_musicxml(out)["status"] == "pass"
+    parsed = music21.converter.parse(str(out))
+    assert len(parsed.parts) == 2
+
+
+def test_custom_backend_registration_and_dispatch() -> None:
+    import pretty_midi
+
+    def dummy_backend(y_analysis: np.ndarray, sr: int, min_sounding_midi: int = 40) -> tuple[list[dict], pretty_midi.PrettyMIDI, dict]:
+        note = {
+            "start": 0.0,
+            "end": 0.25,
+            "duration": 0.25,
+            "sounding_midi": min_sounding_midi,
+            "sounding_name": "E2",
+            "written_midi": min_sounding_midi,
+            "written_name": "E2",
+            "amplitude": 0.9,
+            "source_pass": "dummy_test",
+        }
+        return [note], pretty_midi.PrettyMIDI(), {"backend": "dummy_test", "overtones_suppressed": 0, "bass_pass_added": 0}
+
+    register_backend("dummy_test", dummy_backend)
+    try:
+        notes, _pm, stats = run_backend(
+            "dummy_test",
+            analysis_wav=Path("/tmp/unused.wav"),
+            y_analysis=np.zeros(100, dtype=np.float32),
+            sr=22050,
+            min_sounding_midi=52,
+            unused_extra_kwarg=True,
+        )
+        assert stats["backend"] == "dummy_test"
+        assert len(notes) == 1 and notes[0]["sounding_midi"] == 52
+    finally:
+        BACKENDS.pop("dummy_test", None)
+
+
+def test_inspect_measures_uses_analysis_audio_source(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    bundle = tmp_path / "stem-test"
+    for sub in ("audio/stems/htdemucs/full_44k_stereo", "extracted", "renders", "score"):
+        (bundle / sub).mkdir(parents=True, exist_ok=True)
+
+    sr = 22050
+    t = np.linspace(0, 2.0, sr * 2, endpoint=False)
+    # Distinct frequencies: full mix = 220Hz, stem = 660Hz
+    sf.write(str(bundle / "audio" / "full_44k_mono.wav"), (0.5 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), sr)
+    stem_rel = "audio/stems/htdemucs/full_44k_stereo/other.wav"
+    sf.write(str(bundle / stem_rel), (0.5 * np.sin(2 * np.pi * 660 * t)).astype(np.float32), sr)
+    sf.write(str(bundle / "renders" / "stem-test_rendered.wav"), (0.5 * np.sin(2 * np.pi * 660 * t)).astype(np.float32), sr)
+
+    slots = [{"beat_eighth": s + 1, "slot_index": s + 1, "time_sec": s * 0.25, "notes": []} for s in range(8)]
+    qdata = {
+        "analysis": {
+            "audio_source": stem_rel,
+            "instrument": "acoustic-guitar",
+            "meter": "4/4",
+            "subdivision": 8,
+            "tuning": "EADGBE",
+            "capo": 0,
+            "grid": {"quarter_bpm": 120.0, "dotted_quarter_bpm": 120.0, "slot_sec": 0.25, "eighth_sec": 0.25},
+        },
+        "measures": [{"measure": 1, "start_sec": 0.0, "slots": slots}],
+    }
+    (bundle / "extracted" / "quantized_measures.json").write_text(json.dumps(qdata), encoding="utf-8")
+
+    res = subprocess.run(
+        [sys.executable, str(TOOLS_DIR / "inspect_measures.py"), str(bundle), "--measures", "1", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(res.stdout)
+    sliced_wav = Path(payload["inspected"][0]["audio_original"])
+    y_slice, slice_sr = sf.read(str(sliced_wav), dtype="float32")
+    # Dominant FFT peak of the sliced audio must be ~660Hz (the stem), NOT 220Hz (full mix)
+    spectrum = np.abs(np.fft.rfft(y_slice))
+    freqs = np.fft.rfftfreq(len(y_slice), 1.0 / slice_sr)
+    peak_hz = float(freqs[int(np.argmax(spectrum))])
+    assert abs(peak_hz - 660.0) < 20.0, f"Expected stem audio (~660Hz), got {peak_hz:.1f}Hz"
