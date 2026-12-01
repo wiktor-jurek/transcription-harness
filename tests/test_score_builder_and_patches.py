@@ -109,3 +109,99 @@ def test_non_destructive_patches_and_compact_view() -> None:
     assert "M01 @" in view
     assert "F#3(" in view
     assert "*" in view
+
+
+def test_build_musicxml_arranger_credit() -> None:
+    qdata = _synthetic_quant_data(meter="9/8", subdivision=8, capo=2)
+    tree = build_musicxml(
+        qdata,
+        title="Scarborough Fair",
+        composer="Traditional",
+        arranger="Jane Doe",
+        key_name="F#m",
+        layout="guitar-linked-tab",
+    )
+    root = tree.getroot()
+    composer_el = root.find("./identification/creator[@type='composer']")
+    arranger_el = root.find("./identification/creator[@type='arranger']")
+    assert composer_el is not None
+    assert composer_el.text == "Traditional\nArranged by Jane Doe"
+    assert arranger_el is not None
+    assert arranger_el.text == "Jane Doe"
+
+
+def test_articulations_emitted_into_valid_musicxml(tmp_path: Path) -> None:
+    qdata = _synthetic_quant_data(meter="9/8", subdivision=8, capo=2)
+    # Tag slot 2 (B3 on string 2) as hammer_on from slot 1 (A3 on string 2), slot 3 (C#4) as slide, slot 6 (A2) as accent
+    qdata["measures"][0]["slots"][1]["notes"][0]["articulation"] = "hammer_on"
+    qdata["measures"][0]["slots"][2]["notes"][0]["articulation"] = "slide"
+    qdata["measures"][0]["slots"][5]["notes"][0]["articulation"] = "accent"
+
+    tree = build_musicxml(qdata, title="Articulation Test", composer="", key_name="F#m", layout="guitar-linked-tab")
+    out = tmp_path / "articulations.musicxml"
+    tree.write(out, encoding="utf-8", xml_declaration=True)
+    xml_txt = out.read_text(encoding="utf-8")
+
+    assert '<slur type="start"' in xml_txt
+    assert '<slur type="stop"' in xml_txt
+    assert '<hammer-on type="start"' in xml_txt
+    assert '<hammer-on type="stop"' in xml_txt
+    assert '<slide type="start"' in xml_txt
+    assert '<slide type="stop"' in xml_txt
+    assert "<accent />" in xml_txt or "<accent/>" in xml_txt
+
+    audit = audit_musicxml(out, max_fret=12, expected_capo=2)
+    assert audit["status"] == "pass", f"Articulation MusicXML audit failed: {audit}"
+    parsed = music21.converter.parse(str(out))
+    assert len(parsed.parts) == 2
+
+
+def test_new_patch_ops_shift_delete_insert_and_articulation() -> None:
+    qdata = _synthetic_quant_data(meter="9/8", subdivision=8, capo=2)
+    patches = {
+        "version": 1,
+        "patches": [
+            {"op": "shift_measure", "measure": 1, "slots": 1},
+            {"op": "set_articulation", "measure": 1, "slot": 3, "pitch": "B3", "articulation": "pull_off"},
+            {"op": "insert_measure", "after_measure": 1},
+            {"op": "delete_measure", "measure": 3},
+        ],
+    }
+    patched, log = apply_patches(qdata, patches)
+    assert all(entry["applied"] for entry in log), f"Unexpected patch failure: {log}"
+    # Measure 1 shifted +1 slot: slot 1 empty, slot 2 has D2+A3, slot 3 has B3 with pull_off
+    m1_slots = patched["measures"][0]["slots"]
+    assert len(m1_slots[0]["notes"]) == 0
+    assert {n["written_name"] for n in m1_slots[1]["notes"]} == {"D2", "A3"}
+    assert m1_slots[2]["notes"][0]["articulation"] == "pull_off"
+    # Inserted empty bar at M2 and deleted old M3 -> 2 measures total, M2 empty
+    assert len(patched["measures"]) == 2
+    assert [m["measure"] for m in patched["measures"]] == [1, 2]
+    assert all(len(sl["notes"]) == 0 for sl in patched["measures"][1]["slots"])
+    view = render_compact_view(patched)
+    assert "B3(2:2)p*" in view
+
+
+def test_patch_score_snapshot_and_restore(tmp_path: Path) -> None:
+    from patch_score import _restore_bundle_state, _snapshot_bundle_state
+
+    bundle = tmp_path / "snap-demo"
+    (bundle / "score").mkdir(parents=True)
+    (bundle / "renders").mkdir(parents=True)
+    (bundle / "score" / "patches.json").write_text('{"version": 1, "patches": []}\n', encoding="utf-8")
+    (bundle / "renders" / "verification_report.json").write_text('{"status": "pass"}\n', encoding="utf-8")
+    (bundle / "manifest.json").write_text('{"slug": "snap-demo"}\n', encoding="utf-8")
+
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    _snapshot_bundle_state(bundle, snap)
+
+    # Mutate bundle state
+    (bundle / "score" / "patches.json").write_text('{"version": 1, "patches": [{"op": "clear_measure"}]}\n', encoding="utf-8")
+    (bundle / "renders" / "extra.png").write_text("junk", encoding="utf-8")
+    (bundle / "manifest.json").write_text('{"slug": "mutated"}\n', encoding="utf-8")
+
+    _restore_bundle_state(bundle, snap)
+    assert '"patches": []' in (bundle / "score" / "patches.json").read_text(encoding="utf-8")
+    assert not (bundle / "renders" / "extra.png").exists()
+    assert '"slug": "snap-demo"' in (bundle / "manifest.json").read_text(encoding="utf-8")
