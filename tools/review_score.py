@@ -1,0 +1,1448 @@
+#!/usr/bin/env python3
+"""Post-verification score weirdness detector, 5-dimension scoring rubric, and anti-spiral stop gate.
+
+Inspects the produced score (patched quantized_measures.json, MusicXML, verification_report.json,
+and manifest.json) for musical, rhythmic, playability, and structural anomalies ("weird things")
+that pass hard MusicXML legality checks yet degrade sheet-music quality.
+
+Rubric (0-100 points = 5 dimensions x 20 points each):
+1. pitch_sanity           (0-20): semitone crunches, out-of-key spikes, octave blips, range & low-conf notes
+2. rhythm_cleanliness     (0-20): same-pitch re-trigger stutters, empty interior bars, ending stubs, tie clutter
+3. playability_idiom      (0-20): string hops, fret whiplash, crowded chords, wide spans, mono polyphony, drum limbs
+4. structural_consistency (0-20): repeated-section slot shifts and high-divergence parallel bars
+5. audio_fidelity         (0-20): anchored to verification_report.json (XML/MIDI/CQT similarity & residuals)
+
+Anti-spiral guardrails (persisted in manifest.json["review"]):
+- Bounded polish passes (default: max 2 refinement passes after baseline pass 0)
+- Good-enough ship threshold (default: >= 85/100 with 0 high-severity findings)
+- Diminishing-returns stop gate (default: stop if a pass gains < +3.0 rubric points)
+- Top-K triage cap (surfaces at most 5 highest-impact actions per pass)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from manifest import (
+    compute_stage_hash,
+    emit_error,
+    emit_json,
+    load_manifest,
+    save_manifest,
+    utc_now_iso,
+)
+from music_theory import (
+    DRUM_MIDI_TO_PART,
+    diatonic_pitch_classes,
+    midi_to_name,
+    resolve_instrument_profile,
+    resolve_tuning,
+)
+from score_ir import apply_patches, diff_sections, load_patches
+
+DEFAULT_SHIP_THRESHOLD = 85.0
+DEFAULT_MAX_PASSES = 2
+DEFAULT_MIN_GAIN = 3.0
+DEFAULT_TOP_ACTIONS = 5
+
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+FRETTED_LAYOUTS = {"guitar-linked-tab", "guitar-standard", "guitar-tab", "bass-tab"}
+MONOPHONIC_LAYOUTS = {"lead-sheet", "bass-staff"}
+
+
+def _finding(
+    category: str,
+    code: str,
+    severity: str,
+    measure: int | None,
+    slot: int | None,
+    summary: str,
+    suggested_action: str,
+    penalty: float,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "category": category,
+        "code": code,
+        "severity": severity,
+        "measure": measure,
+        "slot": slot,
+        "summary": summary,
+        "suggested_action": suggested_action,
+        "penalty": round(float(penalty), 2),
+        **({"details": details} if details else {}),
+    }
+
+
+def _apply_capped_penalties(
+    findings: list[dict[str, Any]],
+    caps: dict[str, float],
+    max_score: float = 20.0,
+) -> float:
+    by_code: dict[str, float] = {}
+    for f in findings:
+        code = str(f["code"])
+        by_code[code] = by_code.get(code, 0.0) + float(f["penalty"])
+    total_penalty = sum(min(val, caps.get(code, 8.0)) for code, val in by_code.items())
+    return round(max(0.0, max_score - total_penalty), 2)
+
+
+def _count_xml_ties_by_measure(xml_path: Path | None) -> dict[int, int]:
+    """Count <tie type='start'/> elements per measure on Staff 1 (or all staves if single-staff)."""
+    if not xml_path or not xml_path.exists():
+        return {}
+    try:
+        root = ET.parse(xml_path).getroot()
+    except ET.ParseError:
+        return {}
+    part = root.find("part")
+    if part is None:
+        return {}
+
+    counts: dict[int, int] = {}
+    for m_el in part.findall("measure"):
+        m_num = int(m_el.attrib.get("number", "0"))
+        tie_starts = 0
+        for note in m_el.findall("note"):
+            staff = note.findtext("staff", "1")
+            if staff != "1":
+                continue
+            if any(t.attrib.get("type") == "start" for t in note.findall("tie")):
+                tie_starts += 1
+        counts[m_num] = tie_starts
+    return counts
+
+
+def _extract_verification_maps(
+    verification_report: dict[str, Any] | None,
+) -> tuple[dict[int, dict[str, Any]], dict[int, set[str]]]:
+    if not verification_report:
+        return {}, {}
+    audio = verification_report.get("audio_roundtrip", {})
+    by_measure = {int(r["measure"]): r for r in audio.get("measures", []) if "measure" in r}
+    extra_by_measure: dict[int, set[str]] = {}
+    for m_num, row in by_measure.items():
+        extras = {
+            str(h.get("written_name"))
+            for h in (row.get("residual_hypotheses") or [])
+            if h.get("kind") == "extra_pitch" and h.get("written_name")
+        }
+        if extras:
+            extra_by_measure[m_num] = extras
+    return by_measure, extra_by_measure
+
+
+def _audit_pitch_sanity(
+    measures: list[dict[str, Any]],
+    analysis: dict[str, Any],
+    manifest: dict[str, Any],
+    layout: str,
+    is_percussion: bool,
+    bar_scores: dict[int, dict[str, Any]],
+    extra_by_measure: dict[int, set[str]],
+) -> tuple[float, list[dict[str, Any]]]:
+    findings: list[dict[str, Any]] = []
+    if is_percussion:
+        return 20.0, findings
+
+    mus = manifest.get("musical", {})
+    capo = int(mus.get("capo", analysis.get("capo", 0)) or 0)
+    key_written = str(mus.get("key_written") or analysis.get("key_written") or "").strip()
+    diatonic_pcs: set[int] | None = None
+    if key_written:
+        try:
+            diatonic_pcs = diatonic_pitch_classes(key_written)
+        except ValueError:
+            diatonic_pcs = None
+
+    _, profile = resolve_instrument_profile(str(mus.get("instrument") or analysis.get("instrument") or "acoustic-guitar"))
+    prof_lo, prof_hi = profile.get("midi_range", (21, 108))  # type: ignore[misc]
+    min_sounding = int(prof_lo)
+    max_sounding = int(prof_hi)
+    min_written_fretted: int | None = None
+    if layout in FRETTED_LAYOUTS and (mus.get("tuning") or analysis.get("tuning")):
+        try:
+            _, _, open_strings = resolve_tuning(str(mus.get("tuning") or analysis.get("tuning")))
+            min_written_fretted = min(open_strings)
+            min_sounding = min(open_strings) + capo
+            max_fret = int(mus.get("max_fret", analysis.get("max_fret", 15)) or 15)
+            max_sounding = max(open_strings) + capo + max_fret + 4
+        except ValueError:
+            pass
+
+    top_line: list[tuple[int, int, int, str]] = []  # (measure, slot_1based, written_midi, written_name)
+    is_polyphonic_layout = layout in FRETTED_LAYOUTS - {"bass-tab"} or layout == "piano-grand-staff"
+    bass_split_midi = 60 if layout == "piano-grand-staff" else 52
+
+    for m in measures:
+        m_num = int(m["measure"])
+        b_score = bar_scores.get(m_num, {})
+        pe_sim = b_score.get("pitch_exact_similarity")
+        bar_flagged = bool(b_score.get("flagged", False))
+        extra_names = extra_by_measure.get(m_num, set())
+
+        for s_idx, sl in enumerate(m.get("slots", []), start=1):
+            notes = sorted(sl.get("notes", []), key=lambda n: int(n["written_midi"]))
+            if not notes:
+                continue
+
+            top_n = notes[-1]
+            top_midi = int(top_n["written_midi"])
+            # In polyphonic guitar/piano, a slot containing ONLY a bass thumb / LH note is normal
+            # alternating accompaniment, not a downward octave blip in the melody line.
+            if not is_polyphonic_layout or top_midi > bass_split_midi:
+                top_line.append((m_num, s_idx, top_midi, str(top_n.get("written_name") or midi_to_name(top_midi))))
+
+            # 1. Semitone crunches in simultaneous notes
+            for a, b in zip(notes, notes[1:]):
+                if int(b["written_midi"]) - int(a["written_midi"]) == 1:
+                    sev = "medium" if layout == "piano-grand-staff" else "high"
+                    pen = 2.0 if sev == "medium" else 4.0
+                    na = a.get("written_name") or midi_to_name(int(a["written_midi"]))
+                    nb = b.get("written_name") or midi_to_name(int(b["written_midi"]))
+                    findings.append(
+                        _finding(
+                            category="pitch_sanity",
+                            code="semitone_crunch",
+                            severity=sev,
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: simultaneous minor-2nd clash ({na}+{nb}).",
+                            suggested_action=f"Check M{m_num:02d} audio via inspect_measures.py; delete the weaker bleed note with patch_score.py try-patch.",
+                            penalty=pen,
+                            details={"pitches": [na, nb]},
+                        )
+                    )
+
+            for n in notes:
+                w_midi = int(n["written_midi"])
+                s_midi = w_midi + capo
+                w_name = str(n.get("written_name") or midi_to_name(w_midi))
+
+                # 2. Out-of-range pitches
+                if min_written_fretted is not None and w_midi < min_written_fretted:
+                    findings.append(
+                        _finding(
+                            category="pitch_sanity",
+                            code="out_of_range_pitch",
+                            severity="high",
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: {w_name} is below the lowest open string ({midi_to_name(min_written_fretted)}).",
+                            suggested_action=f"Delete or raise {w_name} by an octave in M{m_num:02d} slot {s_idx} via patch_score.py try-patch.",
+                            penalty=3.5,
+                            details={"written_midi": w_midi, "min_written": min_written_fretted},
+                        )
+                    )
+                elif s_midi < (min_sounding - 2) or s_midi > (max_sounding + 2):
+                    findings.append(
+                        _finding(
+                            category="pitch_sanity",
+                            code="out_of_range_pitch",
+                            severity="medium",
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: {w_name} (sounding {midi_to_name(s_midi)}) is outside instrument range ({midi_to_name(min_sounding)}..{midi_to_name(max_sounding)}).",
+                            suggested_action=f"Verify octave of {w_name} in M{m_num:02d}; likely harmonic/sub-octave tracking artifact.",
+                            penalty=2.5,
+                            details={"sounding_midi": s_midi, "range": [min_sounding, max_sounding]},
+                        )
+                    )
+
+                # 3. Out-of-key accidental spikes (audio-aware severity)
+                if diatonic_pcs is not None and (w_midi % 12) not in diatonic_pcs:
+                    if w_name in extra_names:
+                        sev, pen = "high", 3.0
+                        reason = "also flagged as extra_pitch by audio CQT residual"
+                    elif n.get("low_confidence") or n.get("out_of_key"):
+                        sev, pen = "medium", 1.5
+                        reason = "marked low-confidence/out-of-key during extraction"
+                    elif pe_sim is not None and float(pe_sim) >= 0.80 and not bar_flagged:
+                        sev, pen = "low", 0.4
+                        reason = "bar audio match is strong (likely real chromaticism)"
+                    else:
+                        sev, pen = "medium", 1.2
+                        reason = f"non-diatonic in {key_written}"
+                    findings.append(
+                        _finding(
+                            category="pitch_sanity",
+                            code="out_of_key_note",
+                            severity=sev,
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: out-of-key note {w_name} in {key_written} ({reason}).",
+                            suggested_action=(
+                                f"Test deleting or respelling {w_name} in M{m_num:02d} slot {s_idx} via patch_score.py try-patch "
+                                "(keep if try-patch rolls back)."
+                            ),
+                            penalty=pen,
+                            details={"pitch": w_name, "key_written": key_written},
+                        )
+                    )
+
+                # 4. Unresolved low-confidence notes
+                if n.get("low_confidence"):
+                    sev = "medium" if (bar_flagged or (pe_sim is not None and float(pe_sim) < 0.75)) else "low"
+                    pen = 1.5 if sev == "medium" else 0.5
+                    findings.append(
+                        _finding(
+                            category="pitch_sanity",
+                            code="low_confidence_note",
+                            severity=sev,
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: low-confidence note {w_name}? remains in score.",
+                            suggested_action=f"Test removing {w_name} in M{m_num:02d} slot {s_idx} via patch_score.py try-patch.",
+                            penalty=pen,
+                            details={"pitch": w_name, "cqt_confidence": n.get("cqt_confidence")},
+                        )
+                    )
+
+    # 5. Isolated octave blips (sudden >=15 semitone spike in upper voice that immediately snaps back)
+    for idx in range(1, len(top_line) - 1):
+        pm, ps, p_midi, p_name = top_line[idx - 1]
+        cm, cs, c_midi, c_name = top_line[idx]
+        nm, ns, n_midi, n_name = top_line[idx + 1]
+        jump_in = abs(c_midi - p_midi)
+        jump_out = abs(n_midi - c_midi)
+        neighbor_close = abs(n_midi - p_midi) <= 7
+        same_dir_return = (c_midi - p_midi) * (c_midi - n_midi) > 0
+        if jump_in >= 15 and jump_out >= 15 and neighbor_close and same_dir_return:
+            sev = "high" if (jump_in >= 18 or layout in MONOPHONIC_LAYOUTS) else "medium"
+            pen = 4.0 if sev == "high" else 2.0
+            findings.append(
+                _finding(
+                    category="pitch_sanity",
+                    code="octave_blip",
+                    severity=sev,
+                    measure=cm,
+                    slot=cs,
+                    summary=f"M{cm:02d} slot {cs}: isolated register spike {p_name} -> {c_name} -> {n_name} ({jump_in} st leap and return).",
+                    suggested_action=f"Inspect M{cm:02d}; likely an octave/harmonic detection blip on {c_name}.",
+                    penalty=pen,
+                    details={"prev": p_name, "curr": c_name, "next": n_name, "leap_semitones": jump_in},
+                )
+            )
+
+    score = _apply_capped_penalties(
+        findings,
+        caps={
+            "semitone_crunch": 8.0,
+            "out_of_range_pitch": 8.0,
+            "out_of_key_note": 7.0,
+            "low_confidence_note": 4.0,
+            "octave_blip": 8.0,
+        },
+    )
+    return score, findings
+
+
+def _audit_rhythm_cleanliness(
+    measures: list[dict[str, Any]],
+    is_percussion: bool,
+    xml_ties: dict[int, int],
+) -> tuple[float, list[dict[str, Any]]]:
+    findings: list[dict[str, Any]] = []
+    if not measures:
+        return 0.0, [
+            _finding(
+                category="rhythm_cleanliness",
+                code="empty_score",
+                severity="high",
+                measure=None,
+                slot=None,
+                summary="Score contains zero measures.",
+                suggested_action="Re-run extract_notes.py and build_score.py.",
+                penalty=20.0,
+            )
+        ]
+
+    bar_note_counts: list[tuple[int, int]] = []
+    for m in measures:
+        m_num = int(m["measure"])
+        slots = m.get("slots", [])
+        n_count = sum(len(sl.get("notes", [])) for sl in slots)
+        bar_note_counts.append((m_num, n_count))
+
+        # 1. Same-pitch re-trigger stutter on consecutive slots (non-percussion)
+        if not is_percussion and len(slots) >= 2:
+            stutter_streaks: dict[int, list[int]] = {}
+            for s_idx in range(len(slots) - 1):
+                cur_by_p = {int(n["written_midi"]): n for n in slots[s_idx].get("notes", [])}
+                nxt_by_p = {int(n["written_midi"]): n for n in slots[s_idx + 1].get("notes", [])}
+                for midi, n_cur in cur_by_p.items():
+                    if midi in nxt_by_p:
+                        dur_cur = int(n_cur.get("dur_slots", n_cur.get("dur_eighths", 1)) or 1)
+                        if dur_cur >= 2:
+                            stutter_streaks.setdefault(midi, []).append(s_idx + 1)
+
+            for midi, start_slots in stutter_streaks.items():
+                p_name = midi_to_name(midi)
+                if len(start_slots) >= 2:
+                    sev, pen = "high", 3.0
+                else:
+                    sev, pen = "medium", 1.2
+                slot_list = ", ".join(str(s) for s in start_slots)
+                findings.append(
+                    _finding(
+                        category="rhythm_cleanliness",
+                        code="retrigger_stutter",
+                        severity=sev,
+                        measure=m_num,
+                        slot=start_slots[0],
+                        summary=(
+                            f"M{m_num:02d} slot(s) {slot_list}: sustained {p_name} immediately re-triggered "
+                            "on adjacent slot while still ringing."
+                        ),
+                        suggested_action=(
+                            f"Merge duration and delete redundant {p_name} re-attack in M{m_num:02d} slot {start_slots[0] + 1} "
+                            "via patch_score.py try-patch."
+                        ),
+                        penalty=pen,
+                        details={"pitch": p_name, "slots": start_slots},
+                    )
+                )
+
+        # 2. Excessive MusicXML tie clutter
+        ties = xml_ties.get(m_num, 0)
+        if ties >= 6:
+            sev = "high" if ties >= 9 else "medium"
+            pen = 3.0 if sev == "high" else 1.5
+            findings.append(
+                _finding(
+                    category="rhythm_cleanliness",
+                    code="excessive_ties",
+                    severity=sev,
+                    measure=m_num,
+                    slot=None,
+                    summary=f"M{m_num:02d}: {ties} tie-starts on Staff 1 (dense syncopated/fragmented notation).",
+                    suggested_action=f"Check M{m_num:02d} durations and subdivision; simplify overly fragmented notes if audio allows.",
+                    penalty=pen,
+                    details={"tie_starts": ties},
+                )
+            )
+
+    # 3. Empty interior bars & density cliffs
+    non_empty_counts = [cnt for _, cnt in bar_note_counts if cnt > 0]
+    med_density = float(statistics.median(non_empty_counts)) if non_empty_counts else 0.0
+    first_active_idx = next((i for i, (_, cnt) in enumerate(bar_note_counts) if cnt > 0), len(bar_note_counts))
+    last_active_idx = next((i for i in range(len(bar_note_counts) - 1, -1, -1) if bar_note_counts[i][1] > 0), -1)
+
+    for idx, (m_num, cnt) in enumerate(bar_note_counts):
+        if first_active_idx < idx < last_active_idx:
+            if cnt == 0:
+                findings.append(
+                    _finding(
+                        category="rhythm_cleanliness",
+                        code="empty_interior_bar",
+                        severity="high",
+                        measure=m_num,
+                        slot=None,
+                        summary=f"M{m_num:02d}: completely empty interior measure surrounded by active music.",
+                        suggested_action=f"Inspect M{m_num:02d} audio via inspect_measures.py --measures {m_num} to check for missed passage.",
+                        penalty=5.0,
+                    )
+                )
+            elif med_density >= 8 and cnt <= max(1, int(0.18 * med_density)):
+                findings.append(
+                    _finding(
+                        category="rhythm_cleanliness",
+                        code="density_cliff",
+                        severity="medium",
+                        measure=m_num,
+                        slot=None,
+                        summary=f"M{m_num:02d}: abrupt density drop ({cnt} note(s) vs median {med_density:.0f}/bar).",
+                        suggested_action=f"Inspect M{m_num:02d} audio via inspect_measures.py --measures {m_num} for dropped notes.",
+                        penalty=2.0,
+                        details={"note_count": cnt, "median_bar_notes": med_density},
+                    )
+                )
+
+    # 4. Abrupt ending stub bar (only final measure with tiny un-sustained beat-1 hit)
+    last_m = measures[-1]
+    last_num = int(last_m["measure"])
+    last_slots = last_m.get("slots", [])
+    if len(last_slots) >= 6 and len(measures) >= 4:
+        active_last = [(i + 1, sl["notes"]) for i, sl in enumerate(last_slots) if sl.get("notes")]
+        if len(active_last) == 1 and active_last[0][0] == 1:
+            max_dur = max(int(n.get("dur_slots", n.get("dur_eighths", 1)) or 1) for n in active_last[0][1])
+            if max_dur <= 2:
+                findings.append(
+                    _finding(
+                        category="rhythm_cleanliness",
+                        code="ending_stub_bar",
+                        severity="medium",
+                        measure=last_num,
+                        slot=1,
+                        summary=(
+                            f"M{last_num:02d}: final measure has only a short {max_dur}-slot hit at beat 1 "
+                            f"followed by {len(last_slots) - max_dur} slots of rest."
+                        ),
+                        suggested_action=(
+                            f"Extend final note/chord duration in M{last_num:02d} slot 1 via set_duration "
+                            f"(e.g. dur_slots={len(last_slots)}) if the ending rings out."
+                        ),
+                        penalty=2.5,
+                        details={"max_dur_slots": max_dur, "bar_slots": len(last_slots)},
+                    )
+                )
+
+    score = _apply_capped_penalties(
+        findings,
+        caps={
+            "retrigger_stutter": 7.0,
+            "excessive_ties": 6.0,
+            "empty_interior_bar": 10.0,
+            "density_cliff": 6.0,
+            "ending_stub_bar": 3.0,
+        },
+    )
+    return score, findings
+
+
+def _audit_playability_idiom(
+    measures: list[dict[str, Any]],
+    analysis: dict[str, Any],
+    manifest: dict[str, Any],
+    layout: str,
+    is_percussion: bool,
+) -> tuple[float, list[dict[str, Any]]]:
+    findings: list[dict[str, Any]] = []
+    mus = manifest.get("musical", {})
+    max_fret = int(mus.get("max_fret", analysis.get("max_fret", 12)) or 12)
+    backend = str(analysis.get("backend") or mus.get("backend") or "auto")
+
+    if is_percussion:
+        for m in measures:
+            m_num = int(m["measure"])
+            for s_idx, sl in enumerate(m.get("slots", []), start=1):
+                notes = sl.get("notes", [])
+                if len(notes) > 4:
+                    findings.append(
+                        _finding(
+                            category="playability_idiom",
+                            code="drum_limb_overflow",
+                            severity="high",
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: {len(notes)} simultaneous drum hits (> 4 limbs).",
+                            suggested_action=f"Remove weakest simultaneous drum hit in M{m_num:02d} slot {s_idx} via patch_score.py try-patch.",
+                            penalty=4.0,
+                        )
+                    )
+                for n in notes:
+                    midi = int(n["written_midi"])
+                    if midi not in DRUM_MIDI_TO_PART and not n.get("drum_part"):
+                        findings.append(
+                            _finding(
+                                category="playability_idiom",
+                                code="unknown_drum_midi",
+                                severity="medium",
+                                measure=m_num,
+                                slot=s_idx,
+                                summary=f"M{m_num:02d} slot {s_idx}: unmapped drum MIDI pitch {midi}.",
+                                suggested_action="Map pitch into DRUM_KIT_MAP or remove stray trigger.",
+                                penalty=2.0,
+                            )
+                        )
+        score = _apply_capped_penalties(findings, caps={"drum_limb_overflow": 10.0, "unknown_drum_midi": 6.0})
+        return score, findings
+
+    if layout in FRETTED_LAYOUTS:
+        max_poly = 2 if layout == "bass-tab" else 4
+        prev_fretted_pos: tuple[int, float] | None = None  # (global_slot_idx, median_fret)
+        global_slot = 0
+
+        for m in measures:
+            m_num = int(m["measure"])
+            seen_pitch_coords: dict[int, tuple[int, int, int, set[int]]] = {}  # midi -> (string, fret, first_slot, slot_strings)
+            bar_hopped_pitches: set[int] = set()
+
+            for s_idx, sl in enumerate(m.get("slots", []), start=1):
+                global_slot += 1
+                notes = sl.get("notes", [])
+                if not notes:
+                    continue
+
+                slot_strings = {int(n["string"]) for n in notes if n.get("string") is not None}
+
+                if len(notes) > max_poly:
+                    findings.append(
+                        _finding(
+                            category="playability_idiom",
+                            code="crowded_chord",
+                            severity="medium",
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=(
+                                f"M{m_num:02d} slot {s_idx}: {len(notes)} simultaneous notes "
+                                f"(exceeds {max_poly}-note cap; build_score silently drops extras)."
+                            ),
+                            suggested_action=(
+                                f"Prune weakest bleed note(s) in M{m_num:02d} slot {s_idx} via patch_score.py try-patch "
+                                "so the intended voicing is explicit."
+                            ),
+                            penalty=1.8,
+                            details={"note_count": len(notes), "cap": max_poly},
+                        )
+                    )
+
+                coords: list[tuple[int, int]] = []
+                fretted_vals: list[int] = []
+                for n in notes:
+                    st = n.get("string")
+                    fr = n.get("fret")
+                    midi = int(n["written_midi"])
+                    if st is None or fr is None:
+                        continue
+                    st_i, fr_i = int(st), int(fr)
+                    coords.append((st_i, fr_i))
+                    if fr_i > 0:
+                        fretted_vals.append(fr_i)
+                    if fr_i > max_fret or fr_i < 0:
+                        findings.append(
+                            _finding(
+                                category="playability_idiom",
+                                code="out_of_range_fret",
+                                severity="medium",
+                                measure=m_num,
+                                slot=s_idx,
+                                summary=f"M{m_num:02d} slot {s_idx}: fret {fr_i} on string {st_i} exceeds max_fret={max_fret}.",
+                                suggested_action=f"Refret {midi_to_name(midi)} in M{m_num:02d} slot {s_idx} via set_fret.",
+                                penalty=2.0,
+                            )
+                        )
+
+                    # Same-pitch string hopping within the same bar (ignore hops forced by a simultaneous chord on that string)
+                    if midi in seen_pitch_coords:
+                        prev_s, prev_f, prev_slot, prev_strings = seen_pitch_coords[midi]
+                        if (prev_s, prev_f) != (st_i, fr_i) and midi not in bar_hopped_pitches:
+                            forced_by_chord = (prev_s in slot_strings) or (st_i in prev_strings)
+                            fret_diff = abs(fr_i - prev_f)
+                            if not (forced_by_chord and fret_diff <= 3):
+                                bar_hopped_pitches.add(midi)
+                                findings.append(
+                                    _finding(
+                                        category="playability_idiom",
+                                        code="string_hop",
+                                        severity="medium",
+                                        measure=m_num,
+                                        slot=s_idx,
+                                        summary=(
+                                            f"M{m_num:02d} slot {s_idx}: {midi_to_name(midi)} jumps from "
+                                            f"({prev_s}:{prev_f}) at slot {prev_slot} to ({st_i}:{fr_i})."
+                                        ),
+                                        suggested_action=(
+                                            f"Unify fingering for {midi_to_name(midi)} in M{m_num:02d} using "
+                                            "patch_score.py add/try-patch with set_fret (audio-neutral)."
+                                        ),
+                                        penalty=1.3,
+                                        details={"pitch": midi_to_name(midi), "from": [prev_s, prev_f], "to": [st_i, fr_i]},
+                                    )
+                                )
+                    else:
+                        seen_pitch_coords[midi] = (st_i, fr_i, s_idx, slot_strings)
+
+                # Duplicate strings & wide chord finger spans
+                strings = [s for s, _ in coords]
+                if len(strings) != len(set(strings)):
+                    findings.append(
+                        _finding(
+                            category="playability_idiom",
+                            code="duplicate_string_chord",
+                            severity="high",
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: multiple simultaneous notes assigned to the same string ({coords}).",
+                            suggested_action=f"Reassign one note to an adjacent string in M{m_num:02d} slot {s_idx} via set_fret.",
+                            penalty=4.5,
+                        )
+                    )
+                if len(fretted_vals) >= 2:
+                    span = max(fretted_vals) - min(fretted_vals)
+                    if span >= 5:
+                        sev = "high" if span > 5 else "medium"
+                        pen = 4.0 if sev == "high" else 1.8
+                        findings.append(
+                            _finding(
+                                category="playability_idiom",
+                                code="wide_fret_span",
+                                severity=sev,
+                                measure=m_num,
+                                slot=s_idx,
+                                summary=f"M{m_num:02d} slot {s_idx}: chord requires a {span}-fret finger stretch ({min(fretted_vals)}..{max(fretted_vals)}).",
+                                suggested_action=f"Check alternate string/fret voicings in M{m_num:02d} slot {s_idx} via set_fret.",
+                                penalty=pen,
+                                details={"span": span, "frets": fretted_vals},
+                            )
+                        )
+
+                # Fret position whiplash between nearby active slots
+                if fretted_vals:
+                    cur_centroid = float(statistics.median(fretted_vals))
+                    if prev_fretted_pos is not None:
+                        prev_slot_g, prev_centroid = prev_fretted_pos
+                        gap = global_slot - prev_slot_g
+                        jump = abs(cur_centroid - prev_centroid)
+                        if gap <= 2 and jump >= 5.5:
+                            sev = "high" if jump >= 7.5 else "medium"
+                            pen = 3.0 if sev == "high" else 1.4
+                            findings.append(
+                                _finding(
+                                    category="playability_idiom",
+                                    code="fret_whiplash",
+                                    severity=sev,
+                                    measure=m_num,
+                                    slot=s_idx,
+                                    summary=(
+                                        f"M{m_num:02d} slot {s_idx}: abrupt hand-position jump "
+                                        f"(fret ~{prev_centroid:.1f} -> ~{cur_centroid:.1f} in {gap} slot(s))."
+                                    ),
+                                    suggested_action=f"Check video frames or unify position in M{m_num:02d} slot {s_idx} via set_fret.",
+                                    penalty=pen,
+                                    details={"prev_fret": prev_centroid, "curr_fret": cur_centroid, "slot_gap": gap},
+                                )
+                            )
+                    prev_fretted_pos = (global_slot, cur_centroid)
+
+        score = _apply_capped_penalties(
+            findings,
+            caps={
+                "crowded_chord": 5.0,
+                "out_of_range_fret": 5.0,
+                "string_hop": 6.0,
+                "duplicate_string_chord": 8.0,
+                "wide_fret_span": 7.0,
+                "fret_whiplash": 6.0,
+            },
+        )
+        return score, findings
+
+    if layout == "piano-grand-staff":
+        for m in measures:
+            m_num = int(m["measure"])
+            for s_idx, sl in enumerate(m.get("slots", []), start=1):
+                notes = sl.get("notes", [])
+                rh = sorted(int(n["written_midi"]) for n in notes if int(n["written_midi"]) >= 60)
+                lh = sorted(int(n["written_midi"]) for n in notes if int(n["written_midi"]) < 60)
+                for hand_lbl, hand in (("RH", rh), ("LH", lh)):
+                    if len(hand) >= 2 and (hand[-1] - hand[0]) > 14:
+                        span = hand[-1] - hand[0]
+                        sev = "high" if span > 16 else "medium"
+                        pen = 4.0 if sev == "high" else 2.0
+                        findings.append(
+                            _finding(
+                                category="playability_idiom",
+                                code="wide_hand_span",
+                                severity=sev,
+                                measure=m_num,
+                                slot=s_idx,
+                                summary=f"M{m_num:02d} slot {s_idx}: {hand_lbl} spans {span} semitones ({midi_to_name(hand[0])}..{midi_to_name(hand[-1])}).",
+                                suggested_action=f"Check hand split or remove spurious octave bleed in M{m_num:02d} slot {s_idx}.",
+                                penalty=pen,
+                            )
+                        )
+                    if len(hand) > 5:
+                        findings.append(
+                            _finding(
+                                category="playability_idiom",
+                                code="excessive_polyphony",
+                                severity="medium",
+                                measure=m_num,
+                                slot=s_idx,
+                                summary=f"M{m_num:02d} slot {s_idx}: {hand_lbl} has {len(hand)} simultaneous notes (> 5 fingers).",
+                                suggested_action=f"Prune weakest bleed note(s) in M{m_num:02d} slot {s_idx} via patch_score.py try-patch.",
+                                penalty=2.0,
+                            )
+                        )
+        score = _apply_capped_penalties(findings, caps={"wide_hand_span": 8.0, "excessive_polyphony": 6.0})
+        return score, findings
+
+    # Monophonic layouts (lead-sheet / bass-staff)
+    if layout in MONOPHONIC_LAYOUTS or backend == "monophonic":
+        prev_midi: int | None = None
+        for m in measures:
+            m_num = int(m["measure"])
+            for s_idx, sl in enumerate(m.get("slots", []), start=1):
+                notes = sorted(sl.get("notes", []), key=lambda n: int(n["written_midi"]))
+                if not notes:
+                    continue
+                if len(notes) > 1:
+                    findings.append(
+                        _finding(
+                            category="playability_idiom",
+                            code="monophonic_polyphony",
+                            severity="medium",
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=f"M{m_num:02d} slot {s_idx}: {len(notes)} simultaneous notes in a single-voice layout (lower notes dropped by builder).",
+                            suggested_action=f"Keep only the true melody note in M{m_num:02d} slot {s_idx} via patch_score.py try-patch.",
+                            penalty=1.8,
+                        )
+                    )
+                cur_midi = int(notes[-1]["written_midi"])
+                if prev_midi is not None and abs(cur_midi - prev_midi) >= 16:
+                    findings.append(
+                        _finding(
+                            category="playability_idiom",
+                            code="extreme_register_leap",
+                            severity="medium",
+                            measure=m_num,
+                            slot=s_idx,
+                            summary=(
+                                f"M{m_num:02d} slot {s_idx}: large {abs(cur_midi - prev_midi)}-semitone leap "
+                                f"({midi_to_name(prev_midi)} -> {midi_to_name(cur_midi)})."
+                            ),
+                            suggested_action=f"Verify octave continuity in M{m_num:02d} slot {s_idx}.",
+                            penalty=1.8,
+                        )
+                    )
+                prev_midi = cur_midi
+
+        score = _apply_capped_penalties(findings, caps={"monophonic_polyphony": 7.0, "extreme_register_leap": 7.0})
+        return score, findings
+
+    return 20.0, findings
+
+
+def _audit_structural_consistency(
+    patched_data: dict[str, Any],
+    manifest: dict[str, Any],
+) -> tuple[float, list[dict[str, Any]]]:
+    findings: list[dict[str, Any]] = []
+    measures = patched_data.get("measures", [])
+    sections = manifest.get("musical", {}).get("sections") or {}
+
+    if len(measures) >= 16 and not sections:
+        findings.append(
+            _finding(
+                category="structural_consistency",
+                code="missing_sections_metadata",
+                severity="low",
+                measure=None,
+                slot=None,
+                summary=f"Score has {len(measures)} bars but no rehearsal section marks in manifest.json.",
+                suggested_action="Add rehearsal marks via build_score.py --sections (e.g. '1:A,9:B,17:A\\'').",
+                penalty=1.0,
+            )
+        )
+
+    sec_diffs = diff_sections(patched_data, sections=sections or None)
+    for d in sec_diffs:
+        for b in d.get("bar_diffs", []):
+            bar_a = int(b["bar_a"])
+            bar_b = int(b["bar_b"])
+            if b.get("shift_hint"):
+                findings.append(
+                    _finding(
+                        category="structural_consistency",
+                        code="section_slot_shift",
+                        severity="high",
+                        measure=bar_b,
+                        slot=None,
+                        summary=f"M{bar_b:02d} vs M{bar_a:02d} ({d['section_a']} vs {d['section_b']}): {b['shift_hint']}.",
+                        suggested_action=f"Inspect M{bar_b:02d} alignment via inspect_measures.py --measures {bar_b}; shift or copy motif if drifted.",
+                        penalty=5.0,
+                        details={"bar_a": bar_a, "bar_b": bar_b},
+                    )
+                )
+            diff_n = len(b.get("only_in_a") or []) + len(b.get("only_in_b") or [])
+            if diff_n >= 4:
+                findings.append(
+                    _finding(
+                        category="structural_consistency",
+                        code="section_divergence",
+                        severity="medium",
+                        measure=bar_b,
+                        slot=None,
+                        summary=(
+                            f"M{bar_b:02d} diverges heavily from parallel M{bar_a:02d} "
+                            f"(only M{bar_a:02d}: {b['only_in_a']}; only M{bar_b:02d}: {b['only_in_b']})."
+                        ),
+                        suggested_action=f"Compare M{bar_a:02d} and M{bar_b:02d} audio; patch missing bass/melody notes if unintended.",
+                        penalty=1.8,
+                        details={"bar_a": bar_a, "bar_b": bar_b, "only_in_a": b["only_in_a"], "only_in_b": b["only_in_b"]},
+                    )
+                )
+
+    score = _apply_capped_penalties(
+        findings,
+        caps={
+            "missing_sections_metadata": 1.0,
+            "section_slot_shift": 10.0,
+            "section_divergence": 8.0,
+        },
+    )
+    return score, findings
+
+
+def _audit_audio_fidelity(
+    verification_report: dict[str, Any] | None,
+) -> tuple[float, list[dict[str, Any]], bool]:
+    """Score alignment against verification_report.json. Returns (score, findings, has_hard_failure)."""
+    findings: list[dict[str, Any]] = []
+    if not verification_report:
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="verification_missing",
+                severity="medium",
+                measure=None,
+                slot=None,
+                summary="renders/verification_report.json not found; audio-score fidelity is unverified.",
+                suggested_action="Run tools/render_verify.py and tools/verify_score.py before applying rubric patches.",
+                penalty=6.0,
+            )
+        )
+        return 14.0, findings, False
+
+    has_hard_failure = False
+    xml_rep = verification_report.get("musicxml", {})
+    midi_rep = verification_report.get("midi_alignment", {})
+    audio_rep = verification_report.get("audio_roundtrip", {})
+
+    if xml_rep.get("status") == "fail":
+        has_hard_failure = True
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="musicxml_fail",
+                severity="high",
+                measure=None,
+                slot=None,
+                summary=f"MusicXML structural audit FAILED: {xml_rep.get('errors', [])[:2]}",
+                suggested_action="Fix structural MusicXML errors reported by verify_score.py immediately.",
+                penalty=10.0,
+            )
+        )
+    elif xml_rep.get("status") == "warn":
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="musicxml_warn",
+                severity="medium",
+                measure=None,
+                slot=None,
+                summary=f"MusicXML structural audit warnings: {xml_rep.get('warnings', [])[:2]}",
+                suggested_action="Review MusicXML warnings in verification_report.json.",
+                penalty=2.0,
+            )
+        )
+
+    if midi_rep.get("status") == "fail":
+        has_hard_failure = True
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="midi_fail",
+                severity="high",
+                measure=None,
+                slot=None,
+                summary=f"MIDI alignment audit FAILED: {midi_rep.get('errors', [])[:2]}",
+                suggested_action="Check capo/octave transposition and meter multiplier.",
+                penalty=8.0,
+            )
+        )
+    elif midi_rep.get("status") == "warn":
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="midi_warn",
+                severity="medium",
+                measure=None,
+                slot=None,
+                summary=f"MIDI alignment warnings: {midi_rep.get('warnings', [])[:2]}",
+                suggested_action="Check pitch/duration drift in verification_report.json.",
+                penalty=2.0,
+            )
+        )
+
+    summ = audio_rep.get("summary", {})
+    mean_pe = summ.get("mean_pitch_exact_similarity")
+    if mean_pe is not None:
+        pe_val = float(mean_pe)
+        if pe_val < 0.75:
+            pen = min(8.0, (0.75 - pe_val) * 25.0)
+            sev = "high" if pe_val < 0.60 else "medium"
+            findings.append(
+                _finding(
+                    category="audio_fidelity",
+                    code="low_global_pitch_exact",
+                    severity=sev,
+                    measure=None,
+                    slot=None,
+                    summary=f"Mean pitch-exact CQT similarity is {pe_val:.3f} (target >= 0.75).",
+                    suggested_action="Run inspect_measures.py --flagged and patch worst bars via try-patch.",
+                    penalty=pen,
+                )
+            )
+
+    rows_by_m = {int(r["measure"]): r for r in audio_rep.get("measures", []) if "measure" in r}
+    for m_num in summ.get("flagged_measures", []):
+        row = rows_by_m.get(int(m_num), {})
+        pe = float(row.get("pitch_exact_similarity", 0.0))
+        hyps = row.get("residual_hypotheses") or []
+        hint = ""
+        if hyps:
+            top = hyps[0]
+            kind = "MISSING" if top.get("kind") == "missing_pitch" else "EXTRA"
+            hint = f" (top residual: beat {top.get('beat')} {kind} {top.get('written_name')})"
+        sev = "high" if pe < 0.55 else "medium"
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="audio_flagged_bar",
+                severity=sev,
+                measure=int(m_num),
+                slot=None,
+                summary=f"M{int(m_num):02d}: audio roundtrip flagged (pitch_exact={pe:.3f}){hint}.",
+                suggested_action=f"Run inspect_measures.py --measures {int(m_num)} and test fix with patch_score.py try-patch.",
+                penalty=2.5 if sev == "high" else 1.5,
+            )
+        )
+
+    # Surface up to 3 strongest unresolved audio residuals even on non-flagged bars
+    flagged_set = {int(m) for m in summ.get("flagged_measures", [])}
+    strong_res = [
+        h for h in (summ.get("top_residual_hypotheses") or [])
+        if abs(float(h.get("residual", 0.0))) >= 0.42 and int(h.get("measure", 0)) not in flagged_set
+    ]
+    for h in strong_res[:3]:
+        m_num = int(h["measure"])
+        kind = "MISSING" if h.get("kind") == "missing_pitch" else "EXTRA"
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="strong_pitch_residual",
+                severity="low",
+                measure=m_num,
+                slot=None,
+                summary=(
+                    f"M{m_num:02d} beat {h.get('beat')}: strong CQT residual suggests "
+                    f"{kind} {h.get('written_name')} ({float(h['residual']):+.2f})."
+                ),
+                suggested_action=f"Optionally audition M{m_num:02d} via inspect_measures.py --measures {m_num} and test via try-patch.",
+                penalty=0.5,
+            )
+        )
+
+    score = _apply_capped_penalties(
+        findings,
+        caps={
+            "musicxml_fail": 10.0,
+            "musicxml_warn": 3.0,
+            "midi_fail": 8.0,
+            "midi_warn": 3.0,
+            "low_global_pitch_exact": 8.0,
+            "audio_flagged_bar": 6.0,
+            "strong_pitch_residual": 1.5,
+        },
+    )
+    return score, findings, has_hard_failure
+
+
+def evaluate_stop_gate(
+    total_score: float,
+    high_count: int,
+    medium_count: int,
+    has_hard_failure: bool,
+    refinement_passes_used: int,
+    max_passes: int,
+    delta_from_previous: float | None,
+    ship_threshold: float,
+    min_gain: float,
+) -> dict[str, Any]:
+    """Deterministic anti-spiral stop decision."""
+    passes_remaining = max(0, max_passes - refinement_passes_used)
+
+    if has_hard_failure and refinement_passes_used < max_passes:
+        return {
+            "verdict": "improve",
+            "should_stop": False,
+            "stop_reason": None,
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": passes_remaining,
+            "message": (
+                f"IMPROVE — Hard MusicXML/MIDI verification failure must be resolved "
+                f"({passes_remaining} polish pass(es) remaining)."
+            ),
+        }
+
+    if total_score >= ship_threshold and high_count == 0:
+        return {
+            "verdict": "ship",
+            "should_stop": True,
+            "stop_reason": "threshold_met",
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": passes_remaining,
+            "message": (
+                f"STOP (SHIP) — Rubric score {total_score:.1f}/100 meets threshold "
+                f"(>= {ship_threshold:.0f}) with 0 high-severity issues. Deliver to user."
+            ),
+        }
+
+    if refinement_passes_used >= max_passes:
+        return {
+            "verdict": "stop_budget",
+            "should_stop": True,
+            "stop_reason": "max_passes_reached",
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": 0,
+            "message": (
+                f"STOP (BUDGET) — {refinement_passes_used}/{max_passes} polish passes completed. "
+                "Stop here to avoid a recursive spiral and deliver score with remaining notes."
+            ),
+        }
+
+    if delta_from_previous is not None and delta_from_previous < min_gain:
+        return {
+            "verdict": "stop_diminishing_returns",
+            "should_stop": True,
+            "stop_reason": "diminishing_returns",
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": passes_remaining,
+            "message": (
+                f"STOP (DIMINISHING RETURNS) — Last pass gained {delta_from_previous:+.1f} pts "
+                f"(< +{min_gain:.1f} minimum). Further tweaks risk over-fitting; deliver as-is."
+            ),
+        }
+
+    if high_count == 0 and medium_count == 0:
+        return {
+            "verdict": "ship",
+            "should_stop": True,
+            "stop_reason": "only_low_severity",
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": passes_remaining,
+            "message": (
+                f"STOP (SHIP) — Score {total_score:.1f}/100 has only minor low-severity notes left. "
+                "Not worth another pass; deliver to user."
+            ),
+        }
+
+    return {
+        "verdict": "improve",
+        "should_stop": False,
+        "stop_reason": None,
+        "passes_used": refinement_passes_used,
+        "max_passes": max_passes,
+        "passes_remaining": passes_remaining,
+        "message": (
+            f"IMPROVE — Score {total_score:.1f}/100 ({high_count} high, {medium_count} medium). "
+            f"Address up to {DEFAULT_TOP_ACTIONS} top action(s) via patch_score.py try-patch, "
+            f"then re-run review_score.py ({passes_remaining} polish pass(es) remaining)."
+        ),
+    }
+
+
+def review_score_data(
+    patched_data: dict[str, Any],
+    manifest: dict[str, Any],
+    xml_path: Path | None = None,
+    verification_report: dict[str, Any] | None = None,
+    ship_threshold: float = DEFAULT_SHIP_THRESHOLD,
+    max_passes: int = DEFAULT_MAX_PASSES,
+    min_gain: float = DEFAULT_MIN_GAIN,
+    top_k: int = DEFAULT_TOP_ACTIONS,
+    refinement_passes_used: int = 0,
+    delta_from_previous: float | None = None,
+) -> dict[str, Any]:
+    """Run all 5 rubric dimensions over patched score data and return the structured review report."""
+    analysis = patched_data.get("analysis", {})
+    measures = patched_data.get("measures", [])
+    mus = manifest.get("musical", {})
+    layout = str(mus.get("layout") or analysis.get("layout") or "guitar-linked-tab")
+    is_percussion = (layout == "drum-kit") or (str(analysis.get("backend") or mus.get("backend")) == "percussion")
+
+    bar_scores, extra_by_measure = _extract_verification_maps(verification_report)
+    xml_ties = _count_xml_ties_by_measure(xml_path)
+
+    s_pitch, f_pitch = _audit_pitch_sanity(
+        measures, analysis, manifest, layout, is_percussion, bar_scores, extra_by_measure
+    )
+    s_rhythm, f_rhythm = _audit_rhythm_cleanliness(measures, is_percussion, xml_ties)
+    s_play, f_play = _audit_playability_idiom(measures, analysis, manifest, layout, is_percussion)
+    s_struct, f_struct = _audit_structural_consistency(patched_data, manifest)
+    s_audio, f_audio, has_hard_failure = _audit_audio_fidelity(verification_report)
+
+    dimensions = {
+        "pitch_sanity": {"score": s_pitch, "max": 20.0, "findings_count": len(f_pitch)},
+        "rhythm_cleanliness": {"score": s_rhythm, "max": 20.0, "findings_count": len(f_rhythm)},
+        "playability_idiom": {"score": s_play, "max": 20.0, "findings_count": len(f_play)},
+        "structural_consistency": {"score": s_struct, "max": 20.0, "findings_count": len(f_struct)},
+        "audio_fidelity": {"score": s_audio, "max": 20.0, "findings_count": len(f_audio)},
+    }
+    total_score = round(s_pitch + s_rhythm + s_play + s_struct + s_audio, 1)
+
+    all_findings = f_pitch + f_rhythm + f_play + f_struct + f_audio
+    all_findings.sort(
+        key=lambda f: (
+            SEVERITY_ORDER.get(str(f["severity"]), 3),
+            -float(f["penalty"]),
+            f["measure"] if f["measure"] is not None else 9999,
+            f["slot"] if f["slot"] is not None else 9999,
+        )
+    )
+
+    high_count = sum(1 for f in all_findings if f["severity"] == "high")
+    medium_count = sum(1 for f in all_findings if f["severity"] == "medium")
+    low_count = sum(1 for f in all_findings if f["severity"] == "low")
+
+    # Select top actionable items (high & medium first; cap per bar to avoid cluttering one bar)
+    actionable = [f for f in all_findings if f["severity"] in ("high", "medium")]
+    top_actions: list[dict[str, Any]] = []
+    seen_bar_code: set[tuple[int | None, str]] = set()
+    for f in actionable:
+        key = (f["measure"], str(f["code"]))
+        if key in seen_bar_code:
+            continue
+        seen_bar_code.add(key)
+        top_actions.append(f)
+        if len(top_actions) >= top_k:
+            break
+
+    stop_gate = evaluate_stop_gate(
+        total_score=total_score,
+        high_count=high_count,
+        medium_count=medium_count,
+        has_hard_failure=has_hard_failure,
+        refinement_passes_used=refinement_passes_used,
+        max_passes=max_passes,
+        delta_from_previous=delta_from_previous,
+        ship_threshold=ship_threshold,
+        min_gain=min_gain,
+    )
+
+    return {
+        "rubric_version": 1,
+        "layout": layout,
+        "total_score": total_score,
+        "max_score": 100.0,
+        "delta_from_previous": round(delta_from_previous, 1) if delta_from_previous is not None else None,
+        "dimensions": dimensions,
+        "counts": {
+            "total": len(all_findings),
+            "high": high_count,
+            "medium": medium_count,
+            "low": low_count,
+        },
+        "stop_gate": stop_gate,
+        "top_actions": top_actions,
+        "findings": all_findings,
+    }
+
+
+def _update_review_history(
+    manifest: dict[str, Any],
+    score_hash: str,
+    report: dict[str, Any],
+    max_passes: int,
+    ship_threshold: float,
+    min_gain: float,
+    reset_budget: bool,
+) -> tuple[int, float | None, list[dict[str, Any]]]:
+    """Update idempotent pass history keyed by score_hash so read-only re-runs don't burn passes."""
+    rev = manifest.setdefault("review", {})
+    history: list[dict[str, Any]] = [] if reset_budget else list(rev.get("history") or [])
+
+    snap = {
+        "pass_index": len(history),
+        "score_hash": score_hash,
+        "total_score": report["total_score"],
+        "dimensions": {k: v["score"] for k, v in report["dimensions"].items()},
+        "high_count": report["counts"]["high"],
+        "medium_count": report["counts"]["medium"],
+        "low_count": report["counts"]["low"],
+        "recorded_at": utc_now_iso(),
+    }
+
+    if not history:
+        history.append(snap)
+    elif history[-1].get("score_hash") == score_hash:
+        # Same score state -> refresh snapshot in place without burning another pass
+        snap["pass_index"] = history[-1].get("pass_index", len(history) - 1)
+        history[-1] = snap
+    else:
+        history.append(snap)
+
+    refinement_passes_used = max(0, len(history) - 1)
+    delta = (
+        round(float(history[-1]["total_score"]) - float(history[-2]["total_score"]), 1)
+        if len(history) >= 2
+        else None
+    )
+
+    rev["max_passes"] = max_passes
+    rev["ship_threshold"] = ship_threshold
+    rev["min_gain"] = min_gain
+    rev["passes_completed"] = refinement_passes_used
+    rev["history"] = history
+    return refinement_passes_used, delta, history
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Inspect a produced score for musical/notation weirdness using a 5-dimension rubric with anti-spiral guardrails"
+    )
+    parser.add_argument("bundle", help="Path to transcriptions/<slug>")
+    parser.add_argument("--max-passes", type=int, default=DEFAULT_MAX_PASSES, help=f"Max polish passes after baseline (default: {DEFAULT_MAX_PASSES})")
+    parser.add_argument("--ship-threshold", type=float, default=DEFAULT_SHIP_THRESHOLD, help=f"Score threshold to ship with 0 high issues (default: {DEFAULT_SHIP_THRESHOLD})")
+    parser.add_argument("--min-gain", type=float, default=DEFAULT_MIN_GAIN, help=f"Min rubric point gain required to continue polishing (default: {DEFAULT_MIN_GAIN})")
+    parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_ACTIONS, help=f"Max top actions to surface per pass (default: {DEFAULT_TOP_ACTIONS})")
+    parser.add_argument("--no-record", action="store_true", help="Do not update manifest.json review pass history or write renders/score_review.json")
+    parser.add_argument("--reset-budget", action="store_true", help="Reset review pass history in manifest.json and start a fresh baseline")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON report to stdout")
+    args = parser.parse_args()
+
+    bundle = Path(args.bundle).resolve()
+    manifest = load_manifest(bundle)
+    stem = bundle.name
+
+    quant_path = bundle / "extracted" / "quantized_measures.json"
+    if not quant_path.exists():
+        emit_error(f"Missing {quant_path}", hint="Run tools/extract_notes.py first.", as_json=args.json)
+        return 1
+
+    quant_data = json.loads(quant_path.read_text(encoding="utf-8"))
+    patches_doc = load_patches(bundle)
+    patched_data, _ = apply_patches(quant_data, patches_doc)
+
+    xml_path = bundle / "score" / f"{stem}.musicxml"
+    patches_path = bundle / "score" / "patches.json"
+    ver_path = bundle / "renders" / "verification_report.json"
+    ver_report = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.exists() else None
+
+    score_hash = compute_stage_hash(
+        [quant_path, patches_path, xml_path],
+        {
+            "layout": manifest["musical"].get("layout"),
+            "key_written": manifest["musical"].get("key_written"),
+            "capo": manifest["musical"].get("capo"),
+            "tuning": manifest["musical"].get("tuning"),
+            "sections": manifest["musical"].get("sections"),
+        },
+    )
+
+    # First compute rubric scores
+    prev_hist = [] if args.reset_budget else list(manifest.get("review", {}).get("history") or [])
+    if prev_hist and prev_hist[-1].get("score_hash") == score_hash:
+        est_passes = max(0, len(prev_hist) - 1)
+        est_delta = (
+            round(float(prev_hist[-1]["total_score"]) - float(prev_hist[-2]["total_score"]), 1)
+            if len(prev_hist) >= 2
+            else None
+        )
+    else:
+        est_passes = len(prev_hist)
+        est_delta = None  # will be computed right after total_score is known
+
+    report = review_score_data(
+        patched_data=patched_data,
+        manifest=manifest,
+        xml_path=xml_path if xml_path.exists() else None,
+        verification_report=ver_report,
+        ship_threshold=args.ship_threshold,
+        max_passes=args.max_passes,
+        min_gain=args.min_gain,
+        top_k=args.top_k,
+        refinement_passes_used=est_passes,
+        delta_from_previous=est_delta,
+    )
+
+    # Recompute exact delta + stop gate with updated pass history
+    if not args.no_record:
+        passes_used, delta, history = _update_review_history(
+            manifest=manifest,
+            score_hash=score_hash,
+            report=report,
+            max_passes=args.max_passes,
+            ship_threshold=args.ship_threshold,
+            min_gain=args.min_gain,
+            reset_budget=args.reset_budget,
+        )
+    else:
+        history = prev_hist
+        passes_used = max(0, len(history) - 1) if (history and history[-1].get("score_hash") == score_hash) else len(history)
+        if history and history[-1].get("score_hash") == score_hash:
+            delta = (
+                round(report["total_score"] - float(history[-2]["total_score"]), 1)
+                if len(history) >= 2
+                else None
+            )
+        elif history:
+            delta = round(report["total_score"] - float(history[-1]["total_score"]), 1)
+        else:
+            delta = None
+
+    has_hard_failure = any(f["code"] in ("musicxml_fail", "midi_fail") for f in report["findings"])
+    report["delta_from_previous"] = delta
+    report["score_hash"] = score_hash
+    report["bundle"] = str(bundle)
+    report["stop_gate"] = evaluate_stop_gate(
+        total_score=report["total_score"],
+        high_count=report["counts"]["high"],
+        medium_count=report["counts"]["medium"],
+        has_hard_failure=has_hard_failure,
+        refinement_passes_used=passes_used,
+        max_passes=args.max_passes,
+        delta_from_previous=delta,
+        ship_threshold=args.ship_threshold,
+        min_gain=args.min_gain,
+    )
+    report["history"] = history
+
+    if not args.no_record:
+        out_path = bundle / "renders" / "score_review.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        manifest["artifacts"]["score_review"] = "renders/score_review.json"
+        save_manifest(bundle, manifest)
+
+    if args.json:
+        emit_json(report)
+    else:
+        sg = report["stop_gate"]
+        delta_s = f" ({delta:+.1f} vs prev)" if delta is not None else " (baseline)"
+        print(f"=== Score Weirdness & Quality Review: {stem} ===")
+        print(f"Rubric Total: {report['total_score']:.1f} / 100.0{delta_s} | Verdict: {sg['verdict'].upper()}")
+        print("Dimensions (20 pts each):")
+        for dim_name, dim_val in report["dimensions"].items():
+            label = dim_name.replace("_", " ").title()
+            print(f"  - {label:24s}: {dim_val['score']:5.1f} / 20.0  ({dim_val['findings_count']} finding(s))")
+        print(
+            f"Findings: {report['counts']['high']} high, {report['counts']['medium']} medium, "
+            f"{report['counts']['low']} low (total {report['counts']['total']})"
+        )
+        print(f"Stop Gate: {sg['message']}")
+        if report["top_actions"] and not sg["should_stop"]:
+            print(f"\nTop {len(report['top_actions'])} Priority Actions (apply via patch_score.py try-patch):")
+            for idx, act in enumerate(report["top_actions"], start=1):
+                print(f"  {idx}. [{act['severity'].upper()}] ({act['code']}) {act['summary']}")
+                print(f"     -> {act['suggested_action']}")
+        elif report["top_actions"] and sg["should_stop"]:
+            print("\nRemaining notes (optional / left as-is due to stop gate):")
+            for idx, act in enumerate(report["top_actions"][:3], start=1):
+                print(f"  - [{act['severity'].upper()}] {act['summary']}")
+        if not args.no_record:
+            print(f"\nSaved full review: {bundle / 'renders' / 'score_review.json'}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
