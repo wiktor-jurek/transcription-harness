@@ -1604,6 +1604,24 @@ def _blocker_details(findings: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+
+def _same_pulse_family(a: str, b: str) -> bool:
+    """True when two meters share a beat and differ only in bar length (2/4~4/4~2/2, 6/8~12/8)."""
+    def parse(m: str) -> tuple[int, int] | None:
+        try:
+            n, d = (int(x) for x in m.split("/"))
+            return n, d
+        except (ValueError, AttributeError):
+            return None
+
+    pa, pb = parse(a), parse(b)
+    if not pa or not pb:
+        return False
+    duple = {(2, 4), (4, 4), (2, 2), (4, 2)}
+    compound = {(6, 8), (12, 8)}
+    return (pa in duple and pb in duple) or (pa in compound and pb in compound)
+
+
 def _audit_unconfirmed_facts(analysis: dict[str, Any], manifest: dict[str, Any], layout: str) -> list[dict[str, Any]]:
     """Block when a defaulted/unknown intake fact is contradicted by decisive audio evidence.
 
@@ -1617,18 +1635,28 @@ def _audit_unconfirmed_facts(analysis: dict[str, Any], manifest: dict[str, Any],
 
     meter = str(analysis.get("meter") or mus.get("meter") or "")
     if meter and prov.get("meter", policy.DEFAULT) in policy.UNCONFIRMED_PROVENANCE:
-        votes: list[tuple[str, str]] = []
-        pulse = analysis.get("pulse_meter_suggestion") or {}
-        if pulse.get("meter") and pulse["meter"] != meter:
-            votes.append((str(pulse["meter"]), "beat pulse"))
+        # Collect every source, including ones that agree with the configured meter: dropping agreeing
+        # evidence let a lone dissenting vote look unanimous.
         cands = analysis.get("meter_candidates") or []
+        top = str(cands[0]["meter"]) if cands and cands[0].get("meter") else None
+        pulse = str((analysis.get("pulse_meter_suggestion") or {}).get("meter") or "") or None
+        if pulse and _same_pulse_family(pulse, top or meter):
+            # A beat tracker can't tell 2/4 from 4/4 (it often locks onto half time); bar-level
+            # harmonic/accent periodicity decides the bar length.
+            pulse = None
+        votes: list[tuple[str, str]] = []
+        if pulse:
+            votes.append((pulse, "beat pulse"))
         margin = None
-        # Nobody stated this meter, so a default must not win a near tie: any disagreement forces a decision.
-        if len(cands) >= 2 and cands[0].get("meter") != meter:
-            margin = float(cands[0].get("score", 0)) - float(cands[1].get("score", 0))
-            votes.append((str(cands[0]["meter"]), "harmonic/accent periodicity"))
+        if top:
+            if len(cands) >= 2:
+                margin = float(cands[0].get("score", 0)) - float(cands[1].get("score", 0))
+            votes.append((top, "harmonic/accent periodicity"))
         suggestions = {v for v, _ in votes}
-        if len(suggestions) == 1:
+        dissent = [(v, src) for v, src in votes if v != meter]
+        # Nobody stated this meter, so a default must not win a near tie: any disagreement forces a decision.
+        if dissent and len(suggestions) == 1:
+            votes = dissent
             suggested = next(iter(suggestions))
             strength = "weakly " if (margin is not None and margin < 0.08 and len(votes) == 1) else ""
             findings.append(
@@ -2242,7 +2270,8 @@ def main() -> int:
         if not args.no_record:
             print(f"\nSaved full review: {bundle / 'renders' / 'score_review.json'}")
 
-    return 0
+    # Same contract as --pre-engrave: a blocking verdict exits 2 so run logs and evals see the gate.
+    return 2 if report["stop_gate"]["verdict"] in policy.BLOCKING_VERDICTS else 0
 
 
 if __name__ == "__main__":

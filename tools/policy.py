@@ -291,6 +291,10 @@ REMEDIATION: dict[str, list[str]] = {
 }
 
 
+USER_DECISION_CODES = frozenset({"ambiguous_meter"})
+"""Blockers with no evidence-backed fix: status sets needs_user and never routes around them."""
+
+
 REMEDIATION_PRIORITY = [
     "unconfirmed_meter_mismatch",
     "ambiguous_meter",

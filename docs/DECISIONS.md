@@ -226,3 +226,8 @@ For exact reference fingerings, a `replace_slot` patch can carry `"confirmed_tab
   - Legacy bundles without evidence hashes show as `render_needed` or `review_needed` until re-run.
   - The new benchmark gate flagged review-score regressions against the saved baseline that predate this change. Those bundles were re-reviewed after the baseline was saved.
   - `extract_notes.py` and `review_score.py` are still large; only the stop gate moved out.
+- **Field trial (synthetic 4/4 march, meter and key `unknown`):**
+  - The first version counted only evidence that disagreed with the configured meter. A half-time beat pulse ("2/4") therefore outvoted agreeing bar-level 4/4 evidence, and the run was re-extracted in 2/4.
+  - Fix: every source is counted. A pulse in the same family as the bar candidate (2/4~4/4~2/2, 6/8~12/8) defers to it. A real conflict raises `ambiguous_meter`, which sets `needs_user`, and status no longer routes around it to a runnable grid fix.
+  - The full review now exits 2 on a blocking verdict, the same as `--pre-engrave`, so `th eval` counts it as a gate block.
+  - Open: `low_onset_alignment` fired at 0.49 against 0.50 on a note-perfect transcription (soft synthetic attack against MuseScore's flute). Its `--feel rubato` remediation then printed fractional per-bar tempo marks. A heuristic fix needs the cross-bundle benchmark first. The march e2e test xfails on it.

@@ -34,17 +34,8 @@ def _th(env: dict[str, str], *args: str, timeout: int = 600) -> subprocess.Compl
     return subprocess.run([str(ROOT / "th"), *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout)
 
 
-@pytest.mark.e2e
-def test_state_machine_drives_synthetic_waltz(tmp_path: Path) -> None:
-    env = {**os.environ, "TH_TRANSCRIPTIONS_DIR": str(tmp_path / "t")}
-    media, truth_path = write_fixture("piano-waltz-in-g", tmp_path / "in")
-    truth = json.loads(truth_path.read_text(encoding="utf-8"))
-
-    init = _th(env, "init", str(media), "--instrument", "piano", "--mix-type", "solo", "--meter", "unknown", "--key", "unknown")
-    assert init.returncode == 0, init.stderr
-    bundle = tmp_path / "t" / "piano-waltz-in-g"
-    have_mscore = find_mscore_bin() is not None
-
+def _drive(env: dict[str, str], bundle: Path, have_mscore: bool) -> list[str]:
+    """Follow `./th status` verbatim until a terminal stage; fail on fill-ins or non-advancing commands."""
     stages: list[str] = []
     for _ in range(MAX_STEPS):
         st = json.loads(_th(env, "status", str(bundle), "--json").stdout)
@@ -59,6 +50,21 @@ def test_state_machine_drives_synthetic_waltz(tmp_path: Path) -> None:
         assert len(stages) < 2 or stages[-1] != stages[-2] or stages[-1] == "preflight_needed", stages
     else:
         pytest.fail(f"no terminal stage after {MAX_STEPS} steps: {stages}")
+    return stages
+
+
+@pytest.mark.e2e
+def test_state_machine_drives_synthetic_waltz(tmp_path: Path) -> None:
+    env = {**os.environ, "TH_TRANSCRIPTIONS_DIR": str(tmp_path / "t")}
+    media, truth_path = write_fixture("piano-waltz-in-g", tmp_path / "in")
+    truth = json.loads(truth_path.read_text(encoding="utf-8"))
+
+    init = _th(env, "init", str(media), "--instrument", "piano", "--mix-type", "solo", "--meter", "unknown", "--key", "unknown")
+    assert init.returncode == 0, init.stderr
+    bundle = tmp_path / "t" / "piano-waltz-in-g"
+    have_mscore = find_mscore_bin() is not None
+
+    stages = _drive(env, bundle, have_mscore)
 
     # Unknown meter/key were recovered from audio, and provenance says so.
     m = load_manifest(bundle)
@@ -78,3 +84,24 @@ def test_state_machine_drives_synthetic_waltz(tmp_path: Path) -> None:
     if have_mscore:
         assert stages[-1] in TERMINAL - {"blocked"}, stages
         assert (bundle / "renders" / "piano-waltz-in-g_opening_ab.png").is_file()
+
+
+@pytest.mark.e2e
+def test_state_machine_keeps_correct_default_meter_for_march(tmp_path: Path) -> None:
+    """Regression: a half-time beat pulse (2/4) must not overrule bar-level 4/4 evidence."""
+    env = {**os.environ, "TH_TRANSCRIPTIONS_DIR": str(tmp_path / "t")}
+    media, truth_path = write_fixture("march-in-d", tmp_path / "in")
+    truth = json.loads(truth_path.read_text(encoding="utf-8"))
+    init = _th(env, "init", str(media), "--instrument", "flute", "--mix-type", "solo", "--meter", "unknown", "--key", "unknown")
+    assert init.returncode == 0, init.stderr
+    bundle = tmp_path / "t" / "march-in-d"
+    have_mscore = find_mscore_bin() is not None
+
+    stages = _drive(env, bundle, have_mscore)
+    m = load_manifest(bundle)
+    assert m["musical"]["meter"] == truth["meter"] == "4/4"
+    assert m["musical"]["key_written"] == truth["key_written"] == "D"
+    assert "preflight_blocked" not in stages, stages
+    assert grade_run(bundle, truth_path)["accuracy"]["f1"] >= 0.9
+    if have_mscore and stages[-1] == "blocked":
+        pytest.xfail("known: low_onset_alignment false positive on soft-attack synthetic timbre (onset ~0.49 vs 0.50)")

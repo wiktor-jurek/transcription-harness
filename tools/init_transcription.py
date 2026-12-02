@@ -32,7 +32,7 @@ from manifest import (
     utc_now_iso,
 )
 from music_theory import resolve_instrument_profile
-from policy import DEFAULT, UNKNOWN, USER_INTAKE
+from policy import DEFAULT, FRETTED_LAYOUTS, FRETTED_ONLY_FACTS, UNKNOWN, USER_INTAKE
 
 ROOT = TOOLS_DIR.parent
 INGEST_DIR = ROOT / "ingest"
@@ -266,7 +266,11 @@ def main() -> int:
         print(f"Bundle ready:   {bundle}")
         print(f"Manifest saved: {manifest_path}")
         print(f"Intake sheet:   {intake_path}")
-        unconfirmed = [k for k, v in provenance.items() if v != USER_INTAKE]
+        fretted = resolved_layout in FRETTED_LAYOUTS
+        unconfirmed = [
+            k for k, v in provenance.items()
+            if v != USER_INTAKE and (fretted or k not in FRETTED_ONLY_FACTS)
+        ]
         if unconfirmed:
             print(f"Unconfirmed (evidence may override): {', '.join(unconfirmed)}")
         if archived:

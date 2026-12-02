@@ -292,6 +292,46 @@ def test_pre_engrave_blocks_and_reports_suggested_meter() -> None:
     assert pre["blocker_details"]["unconfirmed_meter_mismatch"]["suggested"] == "3/4"
 
 
+
+@pytest.mark.parametrize(
+    ("configured", "pulse", "top", "expected"),
+    [
+        # Half-time pulse (2/4) under a 4/4 bar candidate is the same binary pulse: nothing to settle.
+        ("4/4", "2/4", "4/4", None),
+        # Agreeing bar-level evidence must be counted, so a lone dissenting pulse is a conflict, not a vote.
+        ("4/4", "3/4", "4/4", "ambiguous_meter"),
+        # Both sources agree against the default.
+        ("4/4", "3/4", "3/4", "unconfirmed_meter_mismatch"),
+        # Compatible pulse defers to the bar-level candidate, which disagrees with the default.
+        ("3/4", "2/4", "4/4", "unconfirmed_meter_mismatch"),
+        ("6/8", "12/8", "12/8", "unconfirmed_meter_mismatch"),
+    ],
+)
+def test_meter_evidence_counts_agreement_and_pulse_families(configured, pulse, top, expected) -> None:
+    m = default_manifest("x")
+    m["provenance"] = {"meter": policy.DEFAULT}
+    analysis = {
+        "meter": configured,
+        "meter_candidates": [{"meter": top, "score": 0.31}, {"meter": "3/4" if top != "3/4" else "4/4", "score": 0.13}],
+        "pulse_meter_suggestion": {"meter": pulse},
+    }
+    codes = [f["code"] for f in _audit_unconfirmed_facts(analysis, m, "lead-sheet")]
+    assert codes == ([expected] if expected else [])
+    if expected == "unconfirmed_meter_mismatch":
+        f = _audit_unconfirmed_facts(analysis, m, "lead-sheet")[0]
+        assert f["details"]["suggested"] == top
+
+
+def test_ambiguous_meter_stops_for_the_user_instead_of_grid_fixing(tmp_path: Path) -> None:
+    res = cli._result(
+        tmp_path, "preflight_blocked", "th extract x --meter <ask the user, or audition the opening>", [],
+        alternatives=["th extract x --feel rubato"], needs_user=True,
+    )
+    assert res["needs_user"] is True
+    assert res["next_command_needs_input"] is True
+    assert "--meter <" in res["next_command"]
+
+
 # ---------------------------------------------------------------------------
 # audition: evidence-bound and stated
 # ---------------------------------------------------------------------------
@@ -310,9 +350,12 @@ def test_audition_requires_notes_and_visual_fallback_requires_overlay(tmp_path: 
     visual = review("--auditioned-by", "visual_fallback", "--audition-notes", "onsets sit on the bar lines throughout")
     assert visual.returncode == 1 and "opening_ab.png" in visual.stdout
     ok = review("--auditioned-by", "human", "--audition-notes", "User: right meter, tempo and key; starts on time.")
-    assert ok.returncode == 0, ok.stdout + ok.stderr
+    # The thin fixture scores below the delivery floor, so the review itself is a gate block (exit 2);
+    # the audition must still be recorded.
+    assert ok.returncode in (0, 2), ok.stdout + ok.stderr
     assert load_manifest(b)["review"]["audition"]["by"] == "human"
     compact = json.loads(ok.stdout)
+    assert (ok.returncode == 2) == (compact["stop_gate"]["verdict"] in policy.BLOCKING_VERDICTS)
     assert "findings" not in compact and compact["report_path"].endswith("score_review.json")
 
 

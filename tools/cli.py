@@ -104,8 +104,9 @@ def _result(bundle: Path, stage: str, next_command: str | None, blockers: list[s
         extra["skip_command"] = runnable(extra["skip_command"])
     alternatives = [runnable(a) for a in extra.pop("alternatives", [])]
     next_command = runnable(next_command)
-    # Prefer a command that runs verbatim; fill-in slots (<...>) go after runnable alternatives.
-    if next_command and has_placeholder(next_command):
+    # Prefer a command that runs verbatim; fill-in slots (<...>) go after runnable alternatives -- unless the
+    # slot is a decision only the user can make, which must not be routed around (e.g. grid-fixing an unsettled meter).
+    if next_command and has_placeholder(next_command) and not extra.get("needs_user"):
         verbatim = next((a for a in alternatives if not has_placeholder(a)), None)
         if verbatim:
             alternatives = [next_command, *[a for a in alternatives if a != verbatim]]
@@ -210,6 +211,7 @@ def compute_bundle_status(bundle: Path) -> dict[str, Any]:
             [f"Preflight verdict {preflight.get('verdict')}: {', '.join(codes) or 'see report'}."],
             alternatives=cmds[1:],
             user_prompt=_blocker_user_prompt(codes),
+            needs_user=bool(set(codes) & policy.USER_DECISION_CODES),
         )
 
     if not xml_path.is_file():
@@ -288,6 +290,7 @@ def compute_bundle_status(bundle: Path) -> dict[str, Any]:
             "blocked", cmds[0], [f"Review blocked delivery ({verdict}): {sg.get('message', '')}".strip()],
             alternatives=cmds[1:],
             user_prompt=_blocker_user_prompt(codes),
+            needs_user=bool(set(codes) & policy.USER_DECISION_CODES),
         )
     if verdict == policy.IMPROVE:
         return res(
