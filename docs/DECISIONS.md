@@ -231,3 +231,26 @@ For exact reference fingerings, a `replace_slot` patch can carry `"confirmed_tab
   - Fix: every source is counted. A pulse in the same family as the bar candidate (2/4~4/4~2/2, 6/8~12/8) defers to it. A real conflict raises `ambiguous_meter`, which sets `needs_user`, and status no longer routes around it to a runnable grid fix.
   - The full review now exits 2 on a blocking verdict, the same as `--pre-engrave`, so `th eval` counts it as a gate block.
   - Open: `low_onset_alignment` fired at 0.49 against 0.50 on a note-perfect transcription (soft synthetic attack against MuseScore's flute). Its `--feel rubato` remediation then printed fractional per-bar tempo marks. A heuristic fix needs the cross-bundle benchmark first. The march e2e test xfails on it.
+
+## ADR-021: Timbre-Aware Onset Gate, Single-Glyph Note Values, Non-Repeating Remediation
+
+- **Status:** Accepted
+- **Context:** The ADR-020 field trial and a run against five Tune Companion play-alongs (AI-generated flute and guitar with known melodies, all started with meter and key passed as `unknown`) exposed three problems:
+  - `low_onset_alignment` blocked note-perfect scores, because a soft-attack source differs from MuseScore's SoundFont attack even when every note is on time. Its `--feel rubato` fix made things worse.
+  - Sustained notes were engraved as tied quarters (`A q~q` on beat 3) where convention writes one half note.
+  - All five tunes looped: status re-suggested `extract --feel rubato` after it was already in effect, and the refine stage re-suggested `inspect` after it had run.
+- **Decision:**
+  - **Grid fit** (`verify_score.grid_onset_fit`): the fraction of detected onsets within a quarter-slot of their quantized slot. It doesn't depend on the renderer. `policy.onset_gap_is_timbre` treats a low onset similarity as timbre when the onsets are on grid, pitch-exact is high and DTW hides no drift. That case becomes `onset_timbre_mismatch`: low severity, it doesn't block shipping. Real grid problems still raise `low_onset_alignment`.
+  - **Single-glyph spelling** (`music_theory.single_glyph_span`): half, dotted-half and whole notes on the beat, dotted halves in compound meters. In 4/4 and 12/8 a note doesn't hide the middle of the bar unless it starts the bar. Both the sustained packer and the guitar tie packer use it. The review flags remaining tied spellings as `split_note_value` (0.75 per chain, capped).
+  - **Non-repeating remediation:** status drops any extraction fix whose flags are already in `extract_notes.params`. When none are left, it sets `needs_user` with a prompt (audition, lock tempo, meter/pickup, trim, or report the best attempt as caveated). The refine stage steps through inspect → auto-refine → the hand-written `try-patch` fill-in, using `run_log.jsonl` since the last full review, and doesn't route around that fill-in.
+- **Consequences:**
+  - The synthetic march ships (F1 1.0). Its onset of 0.49 is now an informational finding. The e2e xfail guard was removed.
+  - Benchmark (11 bundles, old vs new code): no regressions. Both Farewell 9/8 guitar bundles gain +1.5 from cleaner note values. `in-my-arms-instead-vocals` stays blocked (on-grid 0.69, DTW gap 0.16), which is correct.
+  - Tune Companion, before → after:
+    - No tune loops any more. Each one ends at a decision point: audition, the pickup fill-in, or the patch fill-in.
+    - Drowsy Maggie score F1 0.56 → 0.84 (sequence recall 0.67 → 0.95). Calliope House 0.36 → 0.44. Harvest Home 0.22 → 0.35.
+  - Open, and these limit accuracy more than anything above (each needs its own extend-harness change):
+    1. Mixes route to RoFormer vocal/instrumental separation, whose `no_vocals` stem is flute plus guitar, so the melody tracker drops most notes. With `htdemucs_6s` (`other` stem) on The Kesh, raw F1 went from 0.32 to 0.68 and the note count from 40 to 110.
+    2. Meter candidates are only 4/4 and 3/4, so jigs and slip jigs (6/8, 9/8) are never detected.
+    3. Modal keys are estimated as their relative major or minor (E dorian came out as A).
+    4. Rubato mode prints fractional per-bar tempo marks.

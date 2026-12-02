@@ -107,5 +107,5 @@ def test_state_machine_keeps_correct_default_meter_for_march(tmp_path: Path) -> 
     assert m["musical"]["key_written"] == truth["key_written"] == "D"
     assert "preflight_blocked" not in stages, stages
     assert grade_run(bundle, truth_path)["accuracy"]["f1"] >= 0.9
-    if have_mscore and stages[-1] == "blocked":
-        pytest.xfail("known: low_onset_alignment false positive on soft-attack synthetic timbre (onset ~0.49 vs 0.50)")
+    # A soft-attack source that is on time must not block on onset similarity (ADR-021).
+    assert stages[-1] != "blocked", stages

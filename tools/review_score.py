@@ -47,6 +47,8 @@ from music_theory import (
     midi_to_name,
     resolve_instrument_profile,
     resolve_tuning,
+    single_glyph_span,
+    split_duration_to_xml,
 )
 from score_ir import apply_patches, diff_sections, load_patches, simplify_strum_measures
 from verification_evidence import (
@@ -142,6 +144,49 @@ def _count_awkward_rhythms(m_el: ET.Element, divisions: int, compound_meter: boo
     return count
 
 
+def _split_note_values(m_el: ET.Element, divisions: int, meter: tuple[int, int]) -> list[dict[str, int]]:
+    """Tie chains on staff 1 that convention writes as ONE note (e.g. two tied quarters on beat 3 of 4/4)."""
+    num, den = meter
+    group = divisions * 3 // 2 if (den == 8 and num % 3 == 0) else divisions * 4 // den
+    bar = num * divisions * 4 // den
+    pos, chains, open_chains = 0, [], {}
+    for el in m_el:
+        if el.tag in ("backup", "forward"):
+            d = int(el.findtext("duration", "0") or 0)
+            pos += -d if el.tag == "backup" else d
+            continue
+        if el.tag != "note" or el.find("grace") is not None:
+            continue
+        dur = int(el.findtext("duration", "0") or 0)
+        if el.find("chord") is not None:
+            continue
+        start, pos = pos, pos + dur
+        if el.findtext("staff", "1") != "1" or el.find("rest") is not None:
+            continue
+        step = el.findtext("pitch/step", "") + el.findtext("pitch/alter", "0") + el.findtext("pitch/octave", "")
+        key = (el.findtext("voice", "1"), step)
+        ties = {t.attrib.get("type") for t in el.findall("tie")}
+        chain = open_chains.pop(key, None)
+        if chain is not None and "stop" in ties and chain["end"] == start:
+            chain["end"], chain["notes"] = start + dur, chain["notes"] + 1
+        else:
+            chain = {"start": start, "end": start + dur, "notes": 1}
+        if "start" in ties:
+            open_chains[key] = chain
+        elif chain["notes"] > 1:
+            chains.append(chain)
+    out = []
+    for c in chains:
+        total = c["end"] - c["start"]
+        head = single_glyph_span(c["start"], total, group, divisions, bar)
+        if not head:
+            continue
+        ideal = 1 + (len(split_duration_to_xml(total - head, divisions)) if total > head else 0)
+        if c["notes"] > ideal:
+            out.append({"start": c["start"], "dur": total, "notes": c["notes"], "standard_notes": ideal})
+    return out
+
+
 def _inspect_xml_readability(xml_path: Path | None) -> dict[str, Any]:
     """Inspect rendered MusicXML for sight-reading clutter: ties, 16th rests, dual-voice rest soup, missing TAB frets."""
     empty = {
@@ -154,6 +199,7 @@ def _inspect_xml_readability(xml_path: Path | None) -> dict[str, Any]:
         "missing_tab_frets": 0,
         "awkward_by_measure": {},
         "awkward_rhythms_per_bar": 0.0,
+        "split_values_by_measure": {},
     }
     if not xml_path or not xml_path.exists():
         return empty
@@ -181,6 +227,8 @@ def _inspect_xml_readability(xml_path: Path | None) -> dict[str, Any]:
     awkward_by_measure: dict[int, int] = {}
     divisions = 4
     compound_meter = False
+    meter = (4, 4)
+    split_values_by_measure: dict[int, list[dict[str, int]]] = {}
     total_tie_events = 0
     rests_16 = 0
     events_16 = 0
@@ -196,7 +244,12 @@ def _inspect_xml_readability(xml_path: Path | None) -> dict[str, Any]:
             beats_txt, beat_type_txt = attrs.findtext("time/beats"), attrs.findtext("time/beat-type")
             if beats_txt and beat_type_txt and beats_txt.isdigit():
                 compound_meter = beat_type_txt == "8" and int(beats_txt) % 3 == 0
+                if beat_type_txt.isdigit():
+                    meter = (int(beats_txt), int(beat_type_txt))
         awkward_by_measure[m_num] = _count_awkward_rhythms(m_el, divisions, compound_meter)
+        split = _split_note_values(m_el, divisions, meter)
+        if split:
+            split_values_by_measure[m_num] = split
         tie_starts = 0
         has_v2_rest = False
         has_v2_note = False
@@ -247,6 +300,7 @@ def _inspect_xml_readability(xml_path: Path | None) -> dict[str, Any]:
         "missing_tab_frets": missing_tab_frets,
         "awkward_by_measure": awkward_by_measure,
         "awkward_rhythms_per_bar": round(sum(awkward_by_measure.values()) / n_m, 3),
+        "split_values_by_measure": split_values_by_measure,
     }
 
 
@@ -781,9 +835,30 @@ def _audit_rhythm_cleanliness(
                 )
             )
 
+    if xml_readability and not is_percussion:
+        for m_num, chains in sorted((xml_readability.get("split_values_by_measure") or {}).items()):
+            findings.append(
+                _finding(
+                    category="rhythm_cleanliness",
+                    code="split_note_value",
+                    severity="low",
+                    measure=int(m_num),
+                    slot=None,
+                    summary=(
+                        f"{len(chains)} sustained note(s) written as tied beats where one note value is standard "
+                        "(e.g. two tied quarters on beat 3 of 4/4 instead of a half note)."
+                    ),
+                    suggested_action="Rebuild with `th build` (the builder merges on-beat sustains); if it persists, "
+                    "check the bar's grid against the meter.",
+                    penalty=0.75 * len(chains),
+                    details={"chains": chains},
+                )
+            )
+
     score = _apply_capped_penalties(
         findings,
         caps={
+            "split_note_value": 4.0,
             "fussy_rhythm_notation": 6.0,
             "retrigger_stutter": 7.0,
             "excessive_ties": 6.0,
@@ -1453,7 +1528,26 @@ def _audit_audio_fidelity(
     mean_onset = summ.get("mean_onset_similarity")
     if mean_onset is not None:
         onset_val = float(mean_onset)
-        if onset_val < policy.MIN_ONSET_SIMILARITY:
+        if onset_val < policy.MIN_ONSET_SIMILARITY and policy.onset_gap_is_timbre(verification_report):
+            fit = verification_report.get("grid_fit") or {}
+            findings.append(
+                _finding(
+                    category="audio_fidelity",
+                    code="onset_timbre_mismatch",
+                    severity="low",
+                    measure=None,
+                    slot=None,
+                    summary=(
+                        f"Rendered onsets match the original weakly (mean_onset={onset_val:.3f}), but "
+                        f"{float(fit['on_grid_fraction']):.0%} of detected onsets sit on their grid slots and the "
+                        "notes match: the gap is attack timbre (SoundFont vs. source), not timing."
+                    ),
+                    suggested_action="No re-extraction needed; confirm the groove in the opening A/B audition.",
+                    penalty=1.0,
+                    details={"mean_onset_similarity": onset_val, "grid_fit": fit},
+                )
+            )
+        elif onset_val < policy.MIN_ONSET_SIMILARITY:
             sev = "high" if onset_val < 0.40 else "medium"
             pen = 5.0 if sev == "high" else 3.0
             findings.append(

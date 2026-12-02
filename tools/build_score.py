@@ -47,6 +47,7 @@ from music_theory import (
     parse_meter,
     resolve_instrument_profile,
     resolve_tuning,
+    single_glyph_span,
     split_duration_to_xml,
 )
 from piano_hands import split_piano_hands_viterbi
@@ -103,9 +104,6 @@ def _pack_voice_with_ties(
             raw_spans.append({"kind": "rest", "start": idx, "dur": next_onset - idx, "notes": []})
             idx = next_onset
 
-    # Single-glyph multi-beat durations allowed on beat boundaries in simple meters (half, dotted-half, whole)
-    whole_durs = {2 * divisions, 3 * divisions, 4 * divisions}
-
     events: list[dict[str, Any]] = []
     for sp in raw_spans:
         pos = sp["start"]
@@ -116,16 +114,9 @@ def _pack_voice_with_ties(
             g_start = g_idx * group_size
             g_end = min(n_slots, g_start + group_size)
             room = g_end - pos
-            # In simple meters (3/4, 4/4, 2/4), keep on-beat half / dotted-half / whole notes unsplit
-            # (never crossing the midpoint of a 4/4 bar from beat 2 into beat 3).
-            crosses_44_mid = meter_den == 4 and meter_num == 4 and pos == group_size and (pos + rem) > 2 * group_size
-            if meter_den == 4 and pos == g_start and rem in whole_durs and not crosses_44_mid:
-                take = rem
-            elif meter_den == 4 and pos == g_start and rem > 2 * group_size and not crosses_44_mid:
-                # Take a clean half-note chunk before tying into remaining beats (e.g. half tied to eighth)
-                take = 2 * group_size
-            else:
-                take = min(rem, room)
+            # On-beat multi-beat sustains are one half / dotted-half / whole note in every meter (6/8, 9/8
+            # dotted halves included); 4/4 keeps the tie across the middle of the bar (single_glyph_span).
+            take = single_glyph_span(pos, rem, group_size, divisions, n_slots) or min(rem, room)
             for chunk_dur, note_type, dotted in split_duration_to_xml(take, divisions=divisions):
                 piece_list.append(
                     {
@@ -299,6 +290,14 @@ def _pack_sustained_voice(
         group_end = min(len(slots), (idx // group_size + 1) * group_size)
         next_attack = next((pos for pos in range(idx + 1, group_end) if slots[pos]), group_end)
         boundary = min([next_attack, *(end for _, _, end in active.values())])
+        if active and boundary == group_end and idx % group_size == 0:
+            # A sustain that starts on a beat and runs past it is one half / dotted-half / whole note,
+            # not quarters tied beat by beat (convention in single_glyph_span).
+            later = next((pos for pos in range(group_end, len(slots)) if slots[pos]), len(slots))
+            sustain_end = min([later, len(slots), *(end for _, _, end in active.values())])
+            take = single_glyph_span(idx, sustain_end - idx, group_size, divisions, len(slots))
+            if take > boundary - idx:
+                boundary = idx + take
         for duration, note_type, dotted in split_duration_to_xml(boundary - idx, divisions):
             notes = [
                 {**note, "tie_stop": start < idx, "tie_start": end > idx + duration}
@@ -312,7 +311,7 @@ def _pack_sustained_voice(
                 "note_type": note_type,
                 "dotted": dotted,
                 "group_start": idx % group_size == 0,
-                "group_end": idx + duration == group_end,
+                "group_end": (idx + duration) % group_size == 0 or idx + duration == len(slots),
             })
             idx += duration
     carried.update({

@@ -52,9 +52,11 @@ Runs on the extraction before MuseScore and doesn't use polish passes. The resul
 | `unconfirmed_tuning_mismatch` | Check the video or ask, then `--tuning`. |
 | `partial_source_coverage` | Ask whether the dropped audio is a false start or duplicate take before re-extracting. |
 | `strum_shatter` / `rearrange` | `./th build <bundle> --style strum`, or re-extract with `--subdivision 8`. |
-| `low_onset_alignment`, `tempo_drift_masked_by_dtw` | Grid problems: `--feel rubato`, `--pickup-slots`, `--subdivision`, `--no-local-grid`. |
+| `low_onset_alignment`, `tempo_drift_masked_by_dtw` | Grid problems: `--feel rubato`, `--pickup-slots`, `--subdivision`, `--no-local-grid`. Raised only when the detected onsets are off their grid slots, the notes are wrong, or DTW hides drift; a soft-attack source that is on time gets `onset_timbre_mismatch` (low, informational) instead. |
 
 Confirm `section_suggestions` in `extracted/analysis.json` before building.
+
+`./th status` never re-suggests a re-extraction whose flags are already in effect. When every automatic fix has been tried and the blocker remains, it sets `needs_user`: audition with the user and decide (lock the tempo, give the meter or pickup, trim the take), or report the best attempt with the blocker as a caveat.
 
 ## Video: contact sheet and fretboard positions
 

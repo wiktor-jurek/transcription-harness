@@ -106,7 +106,8 @@ def _result(bundle: Path, stage: str, next_command: str | None, blockers: list[s
     next_command = runnable(next_command)
     # Prefer a command that runs verbatim; fill-in slots (<...>) go after runnable alternatives -- unless the
     # slot is a decision only the user can make, which must not be routed around (e.g. grid-fixing an unsettled meter).
-    if next_command and has_placeholder(next_command) and not extra.get("needs_user"):
+    keep_fill_in = extra.pop("fill_in_is_next", False)
+    if next_command and has_placeholder(next_command) and not extra.get("needs_user") and not keep_fill_in:
         verbatim = next((a for a in alternatives if not has_placeholder(a)), None)
         if verbatim:
             alternatives = [next_command, *[a for a in alternatives if a != verbatim]]
@@ -206,12 +207,13 @@ def compute_bundle_status(bundle: Path) -> dict[str, Any]:
         if preflight.get("verdict") == policy.REARRANGE:
             codes = ["strum_shatter", *codes]
         cmds = policy.remediation_for(codes, rel, preflight.get("blocker_details"))
+        cmds, exhausted = _untried_remediation(cmds, manifest, rel, codes)
         return res(
             "preflight_blocked", cmds[0] if cmds else f"th review {rel} --pre-engrave --full --json",
             [f"Preflight verdict {preflight.get('verdict')}: {', '.join(codes) or 'see report'}."],
             alternatives=cmds[1:],
-            user_prompt=_blocker_user_prompt(codes),
-            needs_user=bool(set(codes) & policy.USER_DECISION_CODES),
+            user_prompt=exhausted.get("user_prompt") or _blocker_user_prompt(codes),
+            needs_user=exhausted.get("needs_user", False) or bool(set(codes) & policy.USER_DECISION_CODES),
         )
 
     if not xml_path.is_file():
@@ -284,23 +286,34 @@ def compute_bundle_status(bundle: Path) -> dict[str, Any]:
         if verdict == policy.REARRANGE:
             codes = ["strum_shatter", *codes]
         cmds = policy.remediation_for(codes, rel, rev_report.get("blocker_details"))
+        cmds, exhausted = _untried_remediation(cmds, manifest, rel, codes)
         if not cmds:
             cmds = [f"th review {rel} --json --full  # read the high-severity findings, then re-extract with targeted flags"]
         return res(
             "blocked", cmds[0], [f"Review blocked delivery ({verdict}): {sg.get('message', '')}".strip()],
             alternatives=cmds[1:],
-            user_prompt=_blocker_user_prompt(codes),
-            needs_user=bool(set(codes) & policy.USER_DECISION_CODES),
+            user_prompt=exhausted.get("user_prompt") or _blocker_user_prompt(codes),
+            needs_user=exhausted.get("needs_user", False) or bool(set(codes) & policy.USER_DECISION_CODES),
         )
     if verdict == policy.IMPROVE:
+        # Each polish step runs once per review: inspect -> auto-refine -> hand-written try-patch (agent judgment).
+        steps = [
+            f"th inspect {rel} --flagged",
+            f"th auto-refine {rel}",
+            f"th patch {rel} try-patch --per-bar --patch '<json patch ops from top_actions>'",
+        ]
+        done = _ran_since_last_review(bundle)
+        todo = [c for c, name in zip(steps, ("inspect", "auto-refine", None)) if name is None or name not in done]
         return res(
-            "refine_needed", f"th inspect {rel} --flagged",
+            "refine_needed", todo[0],
             [f"Rubric {score:.1f}/100: polish pass {sg.get('passes_used', 0) + 1}/{sg.get('max_passes', policy.MAX_PASSES)} recommended."],
             alternatives=[
-                f"th auto-refine {rel}",
-                f"th patch {rel} try-patch --per-bar --patch '[...]'  # top_actions from `th review {rel} --json`",
+                *todo[1:],
                 f"th review {rel}  # after patches + `th render {rel}` + `th verify {rel}`",
             ],
+            # Once the automatic steps ran, the next move is a judgment call (which bars to patch): never
+            # route around it to a step that already ran.
+            fill_in_is_next=len(todo) == 1,
         )
     if verdict in policy.DELIVERABLE_VERDICTS | {policy.NEEDS_AUDITION} and not auditioned:
         mp3 = f"{rel}/renders/{stem}_opening_ab.mp3"
@@ -324,6 +337,45 @@ def compute_bundle_status(bundle: Path) -> dict[str, Any]:
             [f"Rubric score {score:.1f} is below the {policy.CRITIC_MIN:.0f}-point delivery floor."],
         )
     return res("ready_to_ship", f"th ship {rel}", [])
+
+
+def _untried_remediation(cmds: list[str], manifest: dict[str, Any], rel: str, codes: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """Drop re-extractions already in effect; when nothing new is left, hand the decision to the user."""
+    params = ((manifest.get("stages") or {}).get("extract_notes") or {}).get("params") or {}
+    fresh = [c for c in cmds if not policy.remediation_already_applied(c, params)]
+    if fresh or not cmds:
+        return fresh, {}
+    tried = ", ".join(c.split(f"{rel} ", 1)[-1] for c in cmds)
+    return [f"th review {rel} --json --full  # read the findings with the user"], {
+        "needs_user": True,
+        "user_prompt": (
+            f"The automatic fixes for {', '.join(codes)} are already in effect ({tried}) and the blocker remains. "
+            "Ask the user to audition the opening (or inspect the overlay) and decide: lock the tempo "
+            "(`--override-eighth-sec`), give the meter/pickup, or trim the take. If none applies, report the "
+            "best attempt with this blocker as a caveat; don't ship it as verified."
+        ),
+    }
+
+
+def _ran_since_last_review(bundle: Path) -> set[str]:
+    """`th` commands that succeeded after the most recent full review (from run_log.jsonl)."""
+    path = bundle / "run_log.jsonl"
+    if not path.is_file():
+        return set()
+    done: set[str] = set()
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        cmd, args = row.get("cmd"), row.get("args") or []
+        if cmd == "review":
+            if "--pre-engrave" not in args:
+                break
+            continue
+        if row.get("returncode") == 0 and cmd:
+            done.add(str(cmd))
+    return done
 
 
 def _blocker_user_prompt(codes: list[str]) -> str | None:

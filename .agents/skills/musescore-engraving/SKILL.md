@@ -16,6 +16,7 @@ description: Use when a bundle is at build, render, verify, review, refine or au
 - Layouts: `guitar-linked-tab` (default for guitar), `guitar-standard`, `guitar-tab`, `bass-tab`, `bass-staff`, `piano-grand-staff`, `lead-sheet`, `drum-kit`.
 - `--style strum` is for strummed rhythm guitar. It moves 16th pick-sweep shatter onto an 1/8 grid (keeping 8th bass walks), adds chord symbols, uses open-position shapes, and engraves one clean voice. Use it when review or preflight says `rearrange`.
 - Patches in `score/patches.json` are re-applied on every build.
+- Sustained notes are written as one value where convention allows (half / dotted-half / whole on the beat; 4/4 keeps the tie across the middle of the bar). The review flags `split_note_value` when the XML still writes tied beats instead.
 
 ## Render and verify
 

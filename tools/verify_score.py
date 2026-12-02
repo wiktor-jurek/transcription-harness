@@ -24,6 +24,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import policy
 from manifest import emit_error, emit_json, load_manifest, save_manifest
 from music_theory import beat_group_slots, midi_to_name, name_to_midi, parse_meter, resolve_tuning
 from score_ir import apply_patches, load_patches, simplify_strum_measures
@@ -1067,6 +1068,36 @@ def compact_verification(report: dict[str, Any], report_path: Path) -> dict[str,
     }
 
 
+def grid_onset_fit(quant_data: dict[str, Any]) -> dict[str, Any]:
+    """How tightly the extraction's detected onsets sit on their grid slots (renderer-independent).
+
+    Residual = detected start_sec - slot time, as a fraction of the local slot length. A grid that is out of
+    phase or drifting leaves many notes far from their slots; a tight fit means any rendered-vs-original onset
+    gap comes from attack timbre (SoundFont vs. the real instrument), not from the transcription's timing.
+    """
+    ratios: list[float] = []
+    default_slot = float((quant_data.get("analysis") or {}).get("grid", {}).get("slot_sec") or 0.0)
+    for m in quant_data.get("measures") or []:
+        slots = m.get("slots") or []
+        for i, sl in enumerate(slots):
+            nxt = slots[i + 1]["time_sec"] if i + 1 < len(slots) else None
+            slot_len = (float(nxt) - float(sl["time_sec"])) if nxt is not None else default_slot
+            if slot_len <= 0:
+                continue
+            for n in sl.get("notes") or []:
+                if n.get("start_sec") is None:
+                    continue
+                ratios.append(abs(float(n["start_sec"]) - float(sl["time_sec"])) / slot_len)
+    if not ratios:
+        return {"notes": 0, "on_grid_fraction": None, "median_residual_slots": None}
+    arr = np.asarray(ratios)
+    return {
+        "notes": int(arr.size),
+        "on_grid_fraction": round(float(np.mean(arr <= policy.GRID_FIT_SLOT_TOL)), 4),
+        "median_residual_slots": round(float(np.median(arr)), 4),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Closed-loop structural, MIDI, and DTW pitch-exact audio verifier")
     parser.add_argument("bundle", help="Path to transcriptions/<slug>")
@@ -1093,6 +1124,7 @@ def main() -> int:
         return 1
 
     quant_data = json.loads(quant_path.read_text(encoding="utf-8"))
+    grid_fit = grid_onset_fit(quant_data)
     audio_rel = quant_data.get("analysis", {}).get("audio_source", "audio/full_44k_mono.wav")
     orig_wav = (bundle / audio_rel) if not Path(audio_rel).is_absolute() else Path(audio_rel)
     mix_wav = bundle / "audio" / "full_44k_mono.wav"
@@ -1137,6 +1169,7 @@ def main() -> int:
         "musicxml": xml_audit,
         "midi_alignment": midi_audit,
         "audio_roundtrip": audio_audit,
+        "grid_fit": grid_fit,
         "evidence": {
             "render": current_render,
             "render_current": render_current,

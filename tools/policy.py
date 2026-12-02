@@ -31,7 +31,16 @@ TOP_ACTIONS = 5
 """Maximum prioritized actions surfaced per review pass."""
 
 MIN_ONSET_SIMILARITY = 0.50
-"""Below this mean onset similarity, groove/grid is out of phase: blocks delivery."""
+"""Below this mean onset similarity, groove/grid is out of phase: blocks delivery (see onset_gap_is_timbre)."""
+
+GRID_FIT_SLOT_TOL = 0.25
+"""A detected onset within this fraction of a slot of its grid slot counts as on the grid."""
+
+GRID_FIT_MIN_ON_GRID = 0.85
+"""With at least this fraction of onsets on the grid (and pitch-exact intact), low onset similarity is timbre."""
+
+MIN_PITCH_EXACT_FOR_TIMBRE = 0.75
+"""Pitch-exact similarity needed before a low onset score may be put down to attack timbre."""
 
 MAX_DTW_LINEAR_GAP = 0.14
 """Above this, DTW is hiding tempo drift or an interior restart: blocks delivery."""
@@ -232,6 +241,26 @@ def apply_delivery_requirements(gate: dict[str, Any], total_score: float, openin
     return gate
 
 
+def onset_gap_is_timbre(verification_report: dict[str, Any] | None) -> bool:
+    """True when low rendered-vs-original onset similarity is explained by attack timbre, not timing.
+
+    The rendered onset envelope compares a SoundFont attack with the real one, so a soft-attack source
+    (breathy flute, bowed strings, synthesized tones) scores low even when every note is on time. The
+    renderer-independent check is the extraction itself: detected onsets sitting on their grid slots, with
+    the right notes (pitch-exact) and no DTW-masked drift.
+    """
+    if not verification_report:
+        return False
+    fit = verification_report.get("grid_fit") or {}
+    summary = (verification_report.get("audio_roundtrip") or {}).get("summary") or {}
+    on_grid, pe, gap = fit.get("on_grid_fraction"), summary.get("mean_pitch_exact_similarity"), summary.get("dtw_vs_linear_gap")
+    return (
+        on_grid is not None and float(on_grid) >= GRID_FIT_MIN_ON_GRID
+        and pe is not None and float(pe) >= MIN_PITCH_EXACT_FOR_TIMBRE
+        and (gap is None or float(gap) <= MAX_DTW_LINEAR_GAP)
+    )
+
+
 def ship_metric_blockers(verification_report: dict[str, Any] | None) -> list[str]:
     """Delivery blockers derived from verification_report.json metrics."""
     if not verification_report:
@@ -242,7 +271,7 @@ def ship_metric_blockers(verification_report: dict[str, Any] | None) -> list[str
         out.append(f"MusicXML verification status is '{mxml_status}' (must be 'pass').")
     summary = (verification_report.get("audio_roundtrip") or {}).get("summary") or {}
     onset = summary.get("mean_onset_similarity")
-    if onset is not None and float(onset) < MIN_ONSET_SIMILARITY:
+    if onset is not None and float(onset) < MIN_ONSET_SIMILARITY and not onset_gap_is_timbre(verification_report):
         out.append(f"mean_onset_similarity={float(onset):.3f} < {MIN_ONSET_SIMILARITY:.2f} minimum.")
     gap = summary.get("dtw_vs_linear_gap")
     if gap is not None and float(gap) > MAX_DTW_LINEAR_GAP:
@@ -331,3 +360,54 @@ def remediation_for(codes: list[str], rel: str, details: dict[str, Any] | None =
             if cmd not in out:
                 out.append(cmd)
     return out
+
+
+# Extraction flags a remediation can set -> (stages.extract_notes.params key, value parser).
+_EXTRACT_FLAG_PARAMS: dict[str, tuple[str, Any]] = {
+    "--feel": ("feel", str),
+    "--subdivision": ("subdivision", int),
+    "--meter": ("meter", str),
+    "--tuning": ("tuning", str),
+    "--pickup-slots": ("pickup_slots", int),
+    "--override-eighth-sec": ("override_eighth_sec", float),
+}
+_EXTRACT_SWITCH_PARAMS: dict[str, tuple[str, Any]] = {"--no-local-grid": ("local_grid", False)}
+
+
+def remediation_already_applied(cmd: str, extract_params: dict[str, Any] | None) -> bool:
+    """True when `cmd` is a `th extract` re-run whose every flag is already in effect.
+
+    Re-running it would reproduce the same extraction, so the state machine would loop on the same blocker.
+    """
+    import shlex
+
+    if not extract_params:
+        return False
+    try:
+        tokens = shlex.split(cmd.split("  #", 1)[0])
+    except ValueError:
+        return False
+    if len(tokens) < 3 or tokens[1] != "extract" or any("<" in t for t in tokens):
+        return False
+    flags = tokens[3:]
+    if not flags:
+        return False
+    i = 0
+    while i < len(flags):
+        flag = flags[i]
+        if flag in _EXTRACT_SWITCH_PARAMS:
+            key, value = _EXTRACT_SWITCH_PARAMS[flag]
+            if extract_params.get(key) != value:
+                return False
+            i += 1
+        elif flag in _EXTRACT_FLAG_PARAMS and i + 1 < len(flags):
+            key, parse = _EXTRACT_FLAG_PARAMS[flag]
+            try:
+                if parse(extract_params.get(key)) != parse(flags[i + 1]):
+                    return False
+            except (TypeError, ValueError):
+                return False
+            i += 2
+        else:
+            return False  # a flag we can't check might change the extraction
+    return True

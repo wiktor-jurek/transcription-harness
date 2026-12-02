@@ -455,6 +455,26 @@ def slots_per_measure(meter_num: int, meter_den: int, subdivision: int = 8) -> i
     return int(round(val))
 
 
+def single_glyph_span(pos: int, span: int, group: int, divisions: int, bar: int) -> int:
+    """Longest prefix of a sustained note, starting at `pos`, that convention writes as ONE note value.
+
+    Units are grid slots/divisions throughout; `group` is one beat (group) and `bar` the bar length. Returns 0
+    when the note should stay tied beat by beat. Rules: it must start on a beat, cover >= 2 beats, map to a
+    single (optionally dotted) value, and not hide the middle of an even-beat bar unless it starts the bar
+    (4/4: half on 1 or 3, dotted half / whole from 1; 6/8, 9/8: dotted half on a beat; 12/8: on groups 1 and 3).
+    """
+    if group <= 0 or pos % group or span < 2 * group:
+        return 0
+    beat, beats_in_bar = pos // group, bar // group
+    for k in range(min(span // group, beats_in_bar - beat), 1, -1):
+        mid = beats_in_bar // 2
+        if beats_in_bar % 2 == 0 and beats_in_bar >= 4 and beat != 0 and beat < mid < beat + k:
+            continue
+        if len(split_duration_to_xml(k * group, divisions)) == 1:
+            return k * group
+    return 0
+
+
 def beat_group_slots(meter_num: int, meter_den: int, subdivision: int = 8) -> int:
     """Default beaming/beat-group size in grid slots (e.g., 3 eighths in 9/8 or 6/8; 2 eighths in 4/4)."""
     if meter_den == 8 and meter_num % 3 == 0:

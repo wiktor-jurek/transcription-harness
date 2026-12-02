@@ -96,6 +96,9 @@ def rerun_bundle(bundle: Path, mode: str) -> list[str]:
             # verify_score.py exits 1 on warnings even when verification_report.json was written cleanly
             if script == "verify_score.py" and (bundle / "renders" / "verification_report.json").is_file():
                 continue
+            # review_score.py exits 2 on a blocking verdict after saving the review: a gate result, not an error
+            if script == "review_score.py" and (bundle / "renders" / "score_review.json").is_file():
+                continue
             errors.append(f"{script}: {err}")
             break
     return errors
