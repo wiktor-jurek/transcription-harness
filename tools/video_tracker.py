@@ -356,36 +356,48 @@ def track_video(
                         }
                     )
 
-            # Assign fretting vs picking hand
+            # Assign fretting vs picking hand geometrically (MediaPipe handedness assumes selfie/mirrored
+            # video, so relying on "Left"/"Right" strings flips hands on normal front-facing cameras).
             fret_hand = None
             pick_hand = None
-            target_fret_label = "Right" if left_handed else "Left"
+
+            def _dist_to_bbox(pt: tuple[float, float], box: list[int]) -> float:
+                x0, y0, x1, y1 = [float(v) for v in box]
+                dx = max(x0 - pt[0], 0.0, pt[0] - x1)
+                dy = max(y0 - pt[1], 0.0, pt[1] - y1)
+                return math.hypot(dx, dy)
+
             if len(detected) == 2:
-                # If MediaPipe handedness is distinct, trust it; else split by bbox / horizontal position
-                labels = {d["label"] for d in detected}
-                if len(labels) == 2:
-                    fret_hand = next(d for d in detected if d["label"] == target_fret_label)
-                    pick_hand = next(d for d in detected if d["label"] != target_fret_label)
+                if bbox is not None:
+                    d0 = _dist_to_bbox(detected[0]["index_tip"], bbox)
+                    d1 = _dist_to_bbox(detected[1]["index_tip"], bbox)
+                    if d0 <= d1:
+                        fret_hand, pick_hand = detected[0], detected[1]
+                    else:
+                        fret_hand, pick_hand = detected[1], detected[0]
                 else:
                     ordered = sorted(detected, key=lambda d: d["wrist"][0])
-                    if nut_side == "left":
+                    # Unmirrored front-facing camera: right-handed player's fretting hand is on viewer's RIGHT
+                    fret_is_left_in_frame = (nut_side == "left") or (nut_side == "auto" and left_handed)
+                    if fret_is_left_in_frame:
                         fret_hand, pick_hand = ordered[0], ordered[1]
                     else:
                         pick_hand, fret_hand = ordered[0], ordered[1]
             elif len(detected) == 1:
                 d = detected[0]
                 if bbox is not None:
-                    x0, y0, x1, y1 = bbox
-                    ix, iy = d["index_tip"]
-                    in_neck = (x0 - 40 <= ix <= x1 + 40) and (y0 - 40 <= iy <= y1 + 40)
-                    if in_neck:
+                    if _dist_to_bbox(d["index_tip"], bbox) <= 60.0:
                         fret_hand = d
                     else:
                         pick_hand = d
-                elif d["label"] == target_fret_label:
-                    fret_hand = d
                 else:
-                    pick_hand = d
+                    # Without bbox, compare against frame midline using nut_side / handedness
+                    fret_is_left_in_frame = (nut_side == "left") or (nut_side == "auto" and left_handed)
+                    in_fret_half = (d["wrist"][0] < 0.5 * frame_w) if fret_is_left_in_frame else (d["wrist"][0] >= 0.5 * frame_w)
+                    if in_fret_half:
+                        fret_hand = d
+                    else:
+                        pick_hand = d
 
             if fret_hand is not None:
                 fretting_pts.append(fret_hand["index_tip"])
