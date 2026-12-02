@@ -47,15 +47,18 @@ jobs:
       - name: Install system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2t64 || \
-          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2
+          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2t64 xvfb xauth libxcb-cursor0 || \
+          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2 xvfb xauth libxcb-cursor0
 
       - name: Install MuseScore 4 (AppImage, extracted)
         run: |
           curl -fsSL -o mscore.AppImage "$MUSESCORE_APPIMAGE_URL"
           chmod +x mscore.AppImage
           ./mscore.AppImage --appimage-extract > /dev/null
-          echo "MUSESCORE_BIN=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
+          # The AppImage launcher ignores QT_QPA_PLATFORM=offscreen and needs an X display: run it under Xvfb.
+          printf '#!/usr/bin/env bash\nexec xvfb-run -a "%s/squashfs-root/AppRun" "$@"\n' "$PWD" > mscore-xvfb
+          chmod +x mscore-xvfb
+          echo "MUSESCORE_BIN=$PWD/mscore-xvfb" >> "$GITHUB_ENV"
 
       - name: MuseScore smoke test
         run: |
