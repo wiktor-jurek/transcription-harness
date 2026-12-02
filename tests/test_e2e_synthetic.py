@@ -37,6 +37,7 @@ def _th(env: dict[str, str], *args: str, timeout: int = 600) -> subprocess.Compl
 def _drive(env: dict[str, str], bundle: Path, have_mscore: bool) -> list[str]:
     """Follow `./th status` verbatim until a terminal stage; fail on fill-ins or non-advancing commands."""
     stages: list[str] = []
+    last = subprocess.CompletedProcess([], 0, "", "")
     for _ in range(MAX_STEPS):
         st = json.loads(_th(env, "status", str(bundle), "--json").stdout)
         stages.append(st["stage"])
@@ -45,9 +46,12 @@ def _drive(env: dict[str, str], bundle: Path, have_mscore: bool) -> list[str]:
         assert not st["next_command_needs_input"], f"stuck on a fill-in command at {st['stage']}: {st['next_command']}"
         cmd = shlex.split(st["next_command"].split("  #", 1)[0])
         assert cmd[0] == "./th"
-        _th(env, *cmd[1:])
-        # The same stage twice in a row means the command did not advance the state machine.
-        assert len(stages) < 2 or stages[-1] != stages[-2] or stages[-1] == "preflight_needed", stages
+        if len(stages) >= 2 and stages[-1] == stages[-2] and stages[-1] != "preflight_needed":
+            pytest.fail(
+                f"`{st['next_command']}` did not advance the state machine: {stages}\n"
+                f"--- last run (rc={last.returncode}) stdout ---\n{last.stdout[-3000:]}\n--- stderr ---\n{last.stderr[-3000:]}"
+            )
+        last = _th(env, *cmd[1:])
     else:
         pytest.fail(f"no terminal stage after {MAX_STEPS} steps: {stages}")
     return stages
