@@ -254,3 +254,46 @@ For exact reference fingerings, a `replace_slot` patch can carry `"confirmed_tab
     2. Meter candidates are only 4/4 and 3/4, so jigs and slip jigs (6/8, 9/8) are never detected.
     3. Modal keys are estimated as their relative major or minor (E dorian came out as A).
     4. Rubato mode prints fractional per-bar tempo marks.
+
+## ADR-022: Instrument-Routed Stems, Beat-Division Meter Evidence, Signature-First Keys, Readable Rubato Tempo
+
+- **Status:** Accepted
+- **Context:** In the ADR-021 Tune Companion trial (five flute and guitar play-alongs, meter and key passed as `unknown`), four upstream problems capped accuracy well below what the notes allowed:
+  1. Every mix was split by BS-RoFormer into vocals and instrumental, and the flute was tracked against the guitar inside `no_vocals`.
+  2. Meter evidence only modelled 3/4 and 4/4, and the beat tracker locks onto one beat per bar in fast jigs, so 6/8 and 9/8 always came out as 4/4.
+  3. Krumhansl key profiles put E dorian on A major (3 sharps instead of 2).
+  4. Rubato extraction printed a fractional tempo mark on every bar.
+  The trial also exposed a fifth problem: a grid one metrical level too slow (88 BPM eighths for a 174 BPM hornpipe) silently halved the melody through slot dominance.
+- **Decision:**
+  - **Stem routing (`extract_audio.choose_separation`):** voice goes to BS-RoFormer, drums and bass to 4-stem `htdemucs`, and every other melodic or chordal target to `htdemucs_6s` (guitar, piano, or the residual `other` stem for winds and strings). An explicit `--model` or `--separator` always wins.
+  - **Beat division (`extract_notes.estimate_beat_division`):**
+    - The running-note tatum is the log-density mode of the melody's inter-onset intervals.
+    - On the full mix's onset envelope, compare the autocorrelation at 3 and 6 tatums against 2 and 4. A difference of +0.15 or more means groups of three; -0.15 or less means groups of two.
+    - Bar length (6/8, 9/8, 12/8) comes from the same autocorrelation at 6, 9 and 12 tatums.
+    - In the preflight, a confident groups-of-three result supersedes the simple-meter harmonic candidates and a binary pulse. A compound pulse in the same family agrees with it.
+  - **Weak meter evidence goes to the user:** an unconfirmed meter that is supported only by a near-tie bar periodicity (margin < 0.08) and no beat division raises `ambiguous_meter` (`needs_user`). The prompt asks for the meter or the tune type. Bundles with no meter evidence at all keep their previous behaviour.
+  - **Keys (`music_theory.estimate_key_candidates`):**
+    - The signature comes first: the 7-pitch-class set covering the most notes. Signatures within max(3 notes, 2%) of the best stay contenders.
+    - Krumhansl-Schmuckler major/minor correlation then picks among the contenders.
+    - A dorian or mixolydian name is used only when it out-correlates the major/minor reading by 0.25. Pitch counts alone often favour the fifth, and a wrong mode label misleads more than a plain name on the right signature.
+    - Keys such as `E dorian` and `Amix` are accepted everywhere and written with MusicXML `<mode>`.
+  - **`grid_too_coarse` preflight blocker:** raised for monophonic melodies when 25% or more of distinct onsets share a grid slot. The fix is `--subdivision 16`.
+  - **Tempo marks (`build_score.visible_tempo_marks`):** every bar keeps its measured `<sound tempo>` for playback. The printed metronome shows the opening tempo, then only changes of at least 12% that hold into the next bar, as whole numbers. The others are `print-object="no"`, which MuseScore imports as invisible tempo text.
+  - **Blocked on bar-level findings only:** status offers the hand-written `try-patch` fill-in instead of a read-only "read the findings" step that a literal driver repeated. After a patch attempt, it hands over with `needs_user`.
+- **Consequences:**
+  - Tune Companion, ADR-021 code → this change:
+
+    | Tune | Score F1 | Meter | Key |
+    | --- | --- | --- | --- |
+    | Drowsy Maggie | 0.84 → 0.92 | | 2 sharps ✓ |
+    | Harvest Home | 0.35 → 0.81 | | |
+    | The Kesh | 0.32 → 0.70 | 6/8 ✓ | |
+    | Calliope House | 0.44 → 0.67 | 6/8 ✓ | D ✓ |
+
+    For Kid on the Mountain (sequence recall 0.27 → 0.66), the preflight asked for the meter. Its tempo-drifting audio gives no periodicity, and the run was answered as a slip jig (9/8).
+  - Key estimate on 21 labelled extractions: 12 → 18 correct signatures, no regressions.
+  - Benchmark (11 local bundles, `--rerun extract`, old vs new): every review score unchanged. The only stage error is the existing farewell-revised live-edit refusal, as before. Beat division reads "ambiguous" on all of them, so there are no false compound calls.
+  - Open:
+    - 9/8 from audio alone: the slip jig needed the user.
+    - Modal tonic names: only the signature is reliable.
+    - Harvest Home is notated as 16ths at ♩ = 88 rather than 8ths at ♩ = 174. Both are legible, but a tempo-octave prior for dance tunes would match the session convention.

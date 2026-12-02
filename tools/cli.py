@@ -288,7 +288,10 @@ def compute_bundle_status(bundle: Path) -> dict[str, Any]:
         cmds = policy.remediation_for(codes, rel, rev_report.get("blocker_details"))
         cmds, exhausted = _untried_remediation(cmds, manifest, rel, codes)
         if not cmds:
-            cmds = [f"th review {rel} --json --full  # read the high-severity findings, then re-extract with targeted flags"]
+            # No upstream blocker code: bar-level findings (shifted/empty bars, warped bars) sank the score.
+            judgment = _bar_level_judgment(bundle, rel)
+            return res("blocked", judgment.pop("next_command"),
+                       [f"Review blocked delivery ({verdict}): {sg.get('message', '')}".strip()], **judgment)
         return res(
             "blocked", cmds[0], [f"Review blocked delivery ({verdict}): {sg.get('message', '')}".strip()],
             alternatives=cmds[1:],
@@ -332,11 +335,34 @@ def compute_bundle_status(bundle: Path) -> dict[str, Any]:
             ),
         )
     if score < policy.CRITIC_MIN:
+        judgment = _bar_level_judgment(bundle, rel)
         return res(
-            "blocked", f"th review {rel} --json --full  # read the high-severity findings",
-            [f"Rubric score {score:.1f} is below the {policy.CRITIC_MIN:.0f}-point delivery floor."],
+            "blocked", judgment.pop("next_command"),
+            [f"Rubric score {score:.1f} is below the {policy.CRITIC_MIN:.0f}-point delivery floor."], **judgment,
         )
     return res("ready_to_ship", f"th ship {rel}", [])
+
+
+def _bar_level_judgment(bundle: Path, rel: str) -> dict[str, Any]:
+    """Next step when a review blocks on bar-level findings that no extraction flag addresses.
+
+    Reading the findings is not a step (a literal driver repeats it forever): the move is a hand-written
+    patch for the flagged bars, and once one has been tried since the last review, the user decides.
+    """
+    read = f"th review {rel} --json --full  # the high-severity findings name the bars"
+    patch = f"th patch {rel} try-patch --per-bar --patch '<json patch ops for the high-severity bars>'"
+    if "patch" in _ran_since_last_review(bundle):
+        return {
+            "next_command": f"th review {rel}  # after `th render {rel}` + `th verify {rel}`, if the patch changed the score",
+            "alternatives": [read, patch],
+            "needs_user": True,
+            "user_prompt": (
+                "Bar-level problems still block delivery after a patch attempt. Show the user the flagged bars "
+                "(review findings, renders/*.png) and ask whether to keep patching, re-extract (tempo, pickup, "
+                "trim), or accept the best attempt with these bars listed as caveats."
+            ),
+        }
+    return {"next_command": patch, "alternatives": [read], "fill_in_is_next": True}
 
 
 def _untried_remediation(cmds: list[str], manifest: dict[str, Any], rel: str, codes: list[str]) -> tuple[list[str], dict[str, Any]]:
@@ -384,7 +410,7 @@ def _blocker_user_prompt(codes: list[str]) -> str | None:
     if "partial_source_coverage" in codes:
         asks.append("whether the untranscribed part of the recording is a false start or a duplicate take")
     if "ambiguous_meter" in codes or "unconfirmed_meter_mismatch" in codes:
-        asks.append("the meter (e.g. 3/4 waltz vs 4/4), if they know it")
+        asks.append("the meter or tune type (reel/hornpipe 4/4, jig 6/8, slip jig 9/8, waltz 3/4), if they know it")
     if "unconfirmed_tuning_mismatch" in codes:
         asks.append("the tuning/capo, if they know it")
     return ("Ask the user " + "; and ".join(asks) + ".") if asks else None

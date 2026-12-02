@@ -44,7 +44,7 @@ transcription-harness/
 |   |-- fingering_model.py          # Optional open-fret-tab T5 neural fingering prior
 |   |-- playback_events.py          # Exported MusicXML/MIDI playback event extractor
 |   |-- init_transcription.py       # Moves/copies ingest/ media -> transcriptions/<slug>/ + manifest.json
-|   |-- extract_audio.py            # ffmpeg WAV + conditional BS-RoFormer / Demucs stems
+|   |-- extract_audio.py            # ffmpeg WAV + instrument-routed stems (voice: BS-RoFormer; melody/chords: htdemucs_6s)
 |   |-- extract_frames.py           # Video frame sampler + Pillow-annotated contact sheets
 |   |-- extract_notes.py            # Auto tuning cal, backend router, neural/DP grid, Viterbi frets
 |   |-- video_tracker.py            # Dense MediaPipe 3-point projective neck calibration & hand tracking

@@ -19,7 +19,7 @@ Tell the user that rough answers and "not sure" are fine:
 
 1. Which file (if several), title/artist if known.
 2. Instrument(s), and **solo recording or a mix** (this decides whether stems are separated).
-3. Meter and feel (`4/4`, `3/4`, `6/8`, ...; steady or rubato), and key if pitched.
+3. Meter and feel (`4/4`, `3/4`, `6/8`, ...; steady or rubato), and key if pitched. A tune type answers the meter: reel/hornpipe/polka `4/4` or `2/4`, jig `6/8`, slip jig `9/8`, slide `12/8`, waltz `3/4`. Modal keys are fine (`--key "E dorian"`, `Amix`); they get the parent signature (E dorian = 2 sharps).
 4. Notation:
    - plucked strings: tuning, capo, `guitar-linked-tab` / `guitar-standard` / `guitar-tab` / `bass-tab`
    - winds, bowed strings, voice, brass: `lead-sheet` or `bass-staff`; transposing instrument?
@@ -35,6 +35,6 @@ Tell the user that rough answers and "not sure" are fine:
 ```
 
 - Pass `unknown` for every fact the user doesn't know (`--meter`, `--key`, `--mix-type`, `--tuning`, `--capo`). Omitted flags are recorded as `default`. Only what the user actually said becomes `user_intake`.
-- `unknown` keys are estimated from the audio during extraction (`audio_estimated`). An unknown meter is checked against audio evidence by the preflight, which blocks and suggests a value when they disagree.
+- `unknown` keys are estimated from the audio during extraction (`audio_estimated`): the signature comes from scale coverage, so a modal tune gets the right accidentals even when the tonic name is only major/minor. An unknown meter is checked against audio evidence by the preflight, which blocks and suggests a value when they disagree, and asks the user (`ambiguous_meter`) when the evidence is too weak to decide.
 - `init` refuses to overwrite an existing bundle. Continue it with `./th status`, or start over with `--force`, which archives the old state under `archive/<timestamp>/`.
 - `--backend` and `--layout` default from the instrument profile.

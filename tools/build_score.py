@@ -613,6 +613,45 @@ def add_events_to_measure(
                     ET.SubElement(art_el, simple_art_tag)
 
 
+TEMPO_MARK_CHANGE = 0.12
+"""A printed tempo mark changes only when the tempo moves this far (fraction) and stays there for the next bar."""
+
+
+def visible_tempo_marks(bar_bpms: list[float], default_bpm: float) -> list[float | None]:
+    """Per bar: the quarter-note BPM to print, or None to keep the tempo change silent (playback only).
+
+    Rubato extraction measures a tempo for every bar; printing each one (`♩ = 103.27`, `♩ = 99.8`, ...) makes
+    an unreadable part. Print the opening tempo, then only sustained changes of at least TEMPO_MARK_CHANGE
+    (a real section tempo change, an accelerando landing), averaged over the bars it holds for.
+    """
+    bpms = [b if b > 0 else 0.0 for b in bar_bpms]
+    out: list[float | None] = [None] * len(bpms)
+    shown: float | None = None
+    last = default_bpm
+    for i, b in enumerate(bpms):
+        cur = b or last
+        last = cur
+        if shown is None:
+            shown = _settled_bpm(bpms, i, cur)
+            out[i] = shown
+            continue
+        nxt = bpms[i + 1] if i + 1 < len(bpms) and bpms[i + 1] > 0 else cur
+        if abs(cur - shown) / shown >= TEMPO_MARK_CHANGE and abs(nxt - shown) / shown >= TEMPO_MARK_CHANGE and (cur - shown) * (nxt - shown) > 0:
+            shown = _settled_bpm(bpms, i, cur)
+            out[i] = shown
+    return out
+
+
+def _settled_bpm(bpms: list[float], i: int, cur: float, span: int = 4) -> float:
+    """Whole-number mean of the next few bars that stay within TEMPO_MARK_CHANGE of bar i."""
+    window = [cur]
+    for x in bpms[i + 1:i + span]:
+        if x <= 0 or abs(x - cur) / cur >= TEMPO_MARK_CHANGE:
+            break
+        window.append(x)
+    return float(round(sum(window) / len(window)))
+
+
 def build_musicxml(
     quant_data: dict[str, Any],
     title: str,
@@ -735,6 +774,7 @@ def build_musicxml(
     part = ET.SubElement(score, "part", id="P1")
     meter = analysis["meter"]
     last_tempo = None
+    visible_tempo = visible_tempo_marks([float(m.get("quarter_bpm", 0) or 0) for m in measures], quarter_bpm)
 
     for idx, m in enumerate(measures):
         m_num = int(m["measure"])
@@ -874,13 +914,17 @@ def build_musicxml(
         if tempo <= 0:
             raise ValueError(f"Measure {m_num} has an invalid tempo {tempo}.")
         if tempo != last_tempo:
+            # Playback follows every bar's measured tempo; the printed mark only shows the opening tempo and
+            # real tempo changes, as whole numbers (rubato bar-to-bar drift is invisible).
             direction = ET.SubElement(m_el, "direction", placement="above")
-            met = ET.SubElement(ET.SubElement(direction, "direction-type"), "metronome")
+            shown = visible_tempo[idx]
+            met_attrs = {} if shown else {"print-object": "no"}
+            met = ET.SubElement(ET.SubElement(direction, "direction-type"), "metronome", **met_attrs)
             ET.SubElement(met, "beat-unit").text = "quarter"
             compound = meter_den == 8 and meter_num % 3 == 0
             if compound:
                 ET.SubElement(met, "beat-unit-dot")
-            ET.SubElement(met, "per-minute").text = f"{tempo / (1.5 if compound else 1):g}"
+            ET.SubElement(met, "per-minute").text = f"{round((shown or tempo) / (1.5 if compound else 1))}"
             ET.SubElement(direction, "staff").text = "1"
             ET.SubElement(direction, "sound", tempo=f"{tempo:g}")
             last_tempo = tempo

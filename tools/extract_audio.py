@@ -47,6 +47,29 @@ def discover_stems(stems_dir: Path, model: str, stem_base: str) -> dict[str, str
 
 
 DEFAULT_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+VOICE_INSTRUMENTS = frozenset({"voice", "vocals", "vocal", "singer"})
+RHYTHM_SECTION_INSTRUMENTS = frozenset({"drum-kit", "drums", "percussion", "bass-guitar", "bass"})
+
+
+def choose_separation(instrument: str, model_arg: str | None, separator_arg: str, has_roformer: bool) -> tuple[str, str]:
+    """Pick (separator, model) for a mix from the target instrument.
+
+    RoFormer's vocal/instrumental split is the best vocal isolator, but its instrumental stem still holds
+    every instrument, so a melody line over an accompaniment (flute + guitar, fiddle + piano) gets tracked
+    against the accompaniment. Melodic and chordal targets therefore go to the 6-stem Demucs model, whose
+    guitar/piano stems and residual `other` stem (winds, strings, whistles) isolate the part. An explicit
+    --model or --separator always wins.
+    """
+    inst = (instrument or "").lower()
+    if separator_arg == "roformer" or (model_arg and (model_arg.endswith((".ckpt", ".onnx")) or "roformer" in model_arg.lower())):
+        return "roformer", model_arg or DEFAULT_ROFORMER_MODEL
+    if model_arg or separator_arg == "demucs":
+        return "demucs", model_arg or ("htdemucs" if inst in RHYTHM_SECTION_INSTRUMENTS else "htdemucs_6s")
+    if inst in VOICE_INSTRUMENTS:
+        return ("roformer", DEFAULT_ROFORMER_MODEL) if has_roformer else ("demucs", "htdemucs")
+    if inst in RHYTHM_SECTION_INSTRUMENTS:
+        return "demucs", "htdemucs"
+    return "demucs", "htdemucs_6s"
 
 
 def _run_roformer_stems(
@@ -112,7 +135,11 @@ def main() -> int:
         default="auto",
         help="Stem separation backend: auto (BS-RoFormer if --model is a .ckpt/.onnx/bs-roformer, else Demucs), roformer, or demucs",
     )
-    parser.add_argument("--model", default="htdemucs", help="Separation model (e.g. htdemucs, htdemucs_6s, or BS-RoFormer .ckpt)")
+    parser.add_argument(
+        "--model", default=None,
+        help="Separation model (htdemucs, htdemucs_6s, or a BS-RoFormer .ckpt). Default by instrument: voice -> "
+        "BS-RoFormer, drums/bass -> htdemucs, other melodic/chordal parts -> htdemucs_6s.",
+    )
     parser.add_argument("--start", type=float, default=None, help="Optional trim start time in seconds (e.g. to isolate one clean take)")
     parser.add_argument("--end", type=float, default=None, help="Optional trim end time in seconds")
     parser.add_argument("--force", action="store_true", help="Re-run even if stage inputs are unchanged")
@@ -146,22 +173,12 @@ def main() -> int:
         shutil.which("audio-separator") or (Path(sys.executable).parent / "audio-separator").exists()
     )
     inst_name = str(manifest.get("musical", {}).get("instrument") or "").lower()
-    needs_multistem_demucs = inst_name in ("drum-kit", "drums", "bass-guitar", "bass") or args.model == "htdemucs_6s"
-    use_roformer = (
-        args.separator == "roformer"
-        or (
-            args.separator == "auto"
-            and (
-                args.model.endswith((".ckpt", ".onnx"))
-                or "roformer" in args.model.lower()
-                or (has_roformer and args.model == "htdemucs" and not needs_multistem_demucs)
-            )
-        )
-    )
+    separator, model = choose_separation(inst_name, args.model, args.separator, has_roformer)
+    use_roformer = separator == "roformer"
     stage_params = {
         "stems": use_stems,
-        "separator": "roformer" if use_roformer else "demucs",
-        "model": args.model,
+        "separator": separator,
+        "model": model if use_stems else None,
         "start": args.start,
         "end": args.end,
     }
@@ -259,17 +276,17 @@ def main() -> int:
         stems_dir.mkdir(parents=True, exist_ok=True)
         if use_roformer:
             try:
-                abs_stems = _run_roformer_stems(stereo_wav, stems_dir, args.model, args.json)
+                abs_stems = _run_roformer_stems(stereo_wav, stems_dir, model, args.json)
             except RuntimeError as exc:
                 emit_error(str(exc), as_json=args.json)
                 return 1
             stems_map = {k: str(Path(v).relative_to(bundle)) for k, v in abs_stems.items()}
         else:
             if not args.json:
-                print(f"Running Demucs ({args.model}) -> {stems_dir} ...")
+                print(f"Running Demucs ({model}) -> {stems_dir} ...")
             try:
                 res = subprocess.run(
-                    [sys.executable, "-m", "demucs", "-n", args.model, "-o", str(stems_dir), str(stereo_wav)],
+                    [sys.executable, "-m", "demucs", "-n", model, "-o", str(stems_dir), str(stereo_wav)],
                     check=False,
                     capture_output=args.json,
                     text=True,
@@ -290,7 +307,7 @@ def main() -> int:
                 )
                 return res.returncode
 
-            abs_stems = discover_stems(stems_dir, args.model, stereo_wav.stem)
+            abs_stems = discover_stems(stems_dir, model, stereo_wav.stem)
             if not abs_stems:
                 emit_error("Demucs did not produce any stems for this run.", as_json=args.json)
                 return 1

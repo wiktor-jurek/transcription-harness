@@ -1673,6 +1673,7 @@ def _audit_audio_fidelity(
 
 UPSTREAM_BLOCKER_CODES = {
     "partial_source_coverage",
+    "grid_too_coarse",
     "verification_missing",
     "audio_evidence_missing",
     "low_onset_alignment",
@@ -1716,6 +1717,26 @@ def _same_pulse_family(a: str, b: str) -> bool:
     return (pa in duple and pb in duple) or (pa in compound and pb in compound)
 
 
+def _is_compound(meter: str | None) -> bool:
+    try:
+        n, d = (int(x) for x in str(meter).split("/"))
+    except ValueError:
+        return False
+    return d == 8 and n % 3 == 0
+
+
+WEAK_METER_MARGIN = 0.08
+
+
+def _weak_meter_support(votes: list[tuple[str, str]], margin: float | None, division: str | None) -> bool:
+    """True when the only support for an unconfirmed meter is a near-tie bar-periodicity vote (or nothing)."""
+    if division:
+        return False
+    if any(src != "harmonic/accent periodicity" for _, src in votes):
+        return False
+    return margin is None or margin < WEAK_METER_MARGIN
+
+
 def _audit_unconfirmed_facts(analysis: dict[str, Any], manifest: dict[str, Any], layout: str) -> list[dict[str, Any]]:
     """Block when a defaulted/unknown intake fact is contradicted by decisive audio evidence.
 
@@ -1733,19 +1754,37 @@ def _audit_unconfirmed_facts(analysis: dict[str, Any], manifest: dict[str, Any],
         # evidence let a lone dissenting vote look unanimous.
         cands = analysis.get("meter_candidates") or []
         top = str(cands[0]["meter"]) if cands and cands[0].get("meter") else None
+        margin = None
+        if top and len(cands) >= 2:
+            margin = float(cands[0].get("score", 0)) - float(cands[1].get("score", 0))
         pulse = str((analysis.get("pulse_meter_suggestion") or {}).get("meter") or "") or None
-        if pulse and _same_pulse_family(pulse, top or meter):
+        bd = analysis.get("beat_division") or {}
+        division = bd.get("division") if bd.get("division") in ("ternary", "binary") else None
+        division_meter = str(bd["meter"]) if division == "ternary" and bd.get("meter") else None
+        if division == "ternary":
+            # Harmonic/accent candidates only model simple meters (3/4, 4/4) on a quarter-note beat, and the
+            # beat tracker's subdivision call depends on the level it locked onto (one beat per bar in fast
+            # jigs): a confident groups-of-three tatum supersedes both.
+            top, margin = None, None
+            if pulse and not _is_compound(pulse):
+                pulse = None
+        elif division == "binary" and pulse and _is_compound(pulse):
+            pulse = None
+        if pulse and (_same_pulse_family(pulse, division_meter or top or meter) or pulse == division_meter):
             # A beat tracker can't tell 2/4 from 4/4 (it often locks onto half time); bar-level
             # harmonic/accent periodicity decides the bar length.
             pulse = None
         votes: list[tuple[str, str]] = []
+        if division_meter:
+            votes.append((division_meter, "groups-of-three running notes"))
+        elif division == "binary" and _is_compound(meter):
+            votes.append((top or "4/4", "groups-of-two running notes"))
         if pulse:
             votes.append((pulse, "beat pulse"))
-        margin = None
         if top:
-            if len(cands) >= 2:
-                margin = float(cands[0].get("score", 0)) - float(cands[1].get("score", 0))
             votes.append((top, "harmonic/accent periodicity"))
+        if division_meter and _same_pulse_family(division_meter, meter):
+            votes = [(meter if v == division_meter else v, src) for v, src in votes]
         suggestions = {v for v, _ in votes}
         dissent = [(v, src) for v, src in votes if v != meter]
         # Nobody stated this meter, so a default must not win a near tie: any disagreement forces a decision.
@@ -1768,6 +1807,27 @@ def _audit_unconfirmed_facts(analysis: dict[str, Any], manifest: dict[str, Any],
                     details={"configured": meter, "suggested": suggested, "evidence": [s for _, s in votes]},
                 )
             )
+        elif not dissent and (cands or bd) and _weak_meter_support(votes, margin, division):
+            # Nothing stated this meter and nothing measured it confidently either (e.g. a tempo-drifting
+            # slip jig): writing it down would be a guess, so the user decides.
+            alt = str(cands[1]["meter"]) if len(cands) >= 2 and cands[1].get("meter") else None
+            options = sorted({meter, *(o for o in (alt, "6/8", "9/8") if o)})
+            findings.append(
+                _finding(
+                    "structural_consistency",
+                    "ambiguous_meter",
+                    "high",
+                    None,
+                    None,
+                    f"Meter {meter} was never confirmed and the audio evidence for it is weak "
+                    f"(bar-periodicity margin {margin if margin is not None else 'n/a'}, beat division "
+                    f"{bd.get('division') or 'unmeasured'}).",
+                    "Ask the user for the meter (or the tune type: reel, jig, slip jig, waltz...), or audition the "
+                    "opening and pass `--meter` explicitly.",
+                    2.0,
+                    details={"configured": meter, "candidates": options},
+                )
+            )
         elif len(suggestions) > 1:
             findings.append(
                 _finding(
@@ -1782,6 +1842,27 @@ def _audit_unconfirmed_facts(analysis: dict[str, Any], manifest: dict[str, Any],
                     details={"configured": meter, "candidates": sorted(suggestions)},
                 )
             )
+
+    col = analysis.get("grid_onset_collisions") or {}
+    if (
+        analysis.get("backend") == "monophonic"
+        and int(analysis.get("subdivision") or 8) < 16
+        and float(col.get("fraction") or 0.0) >= policy.MAX_GRID_ONSET_COLLISIONS
+    ):
+        findings.append(
+            _finding(
+                "rhythm_cleanliness",
+                "grid_too_coarse",
+                "high",
+                None,
+                None,
+                f"{col['collided']}/{col['onsets']} melody onsets ({col['fraction']:.0%}) share a grid slot with the "
+                "previous note, so they are merged or dropped: the grid runs a metrical level too slow for the melody.",
+                "Re-extract with `--subdivision 16` (or lock the faster tempo with `--override-eighth-sec`).",
+                6.0,
+                details=dict(col),
+            )
+        )
 
     tuning = str(analysis.get("tuning") or mus.get("tuning") or "")
     if (
