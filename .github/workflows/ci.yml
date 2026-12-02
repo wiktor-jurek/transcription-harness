@@ -19,9 +19,56 @@ jobs:
       - name: Install system audio libraries
         run: sudo apt-get update && sudo apt-get install -y libsndfile1 ffmpeg
 
+      - name: Sync tools environment (core + dev + MCP server)
+        working-directory: tools
+        run: uv sync --python 3.11 --extra dev --extra serve
+
+      - name: Lint tools and tests
+        run: tools/.venv/bin/ruff check --config tools/pyproject.toml tools tests
+
+      - name: Run test suite (includes the synthetic e2e run up to MusicXML)
+        run: tools/.venv/bin/pytest -v
+
+  e2e-musescore:
+    # Full render -> verify -> review loop on the synthetic fixture with MuseScore 4 headless.
+    # Experimental until it has been green on main a few times; then drop continue-on-error.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      MUSESCORE_APPIMAGE_URL: https://github.com/musescore/MuseScore/releases/download/v4.7.5/MuseScore-Studio-4.7.5.260831071-x86_64.AppImage  # same version as local testing
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2t64 xvfb xauth libxcb-cursor0 || \
+          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2 xvfb xauth libxcb-cursor0
+
+      - name: Install MuseScore 4 (AppImage, extracted)
+        run: |
+          curl -fsSL -o mscore.AppImage "$MUSESCORE_APPIMAGE_URL"
+          chmod +x mscore.AppImage
+          ./mscore.AppImage --appimage-extract > /dev/null
+          # The AppImage launcher ignores QT_QPA_PLATFORM=offscreen and needs an X display: run it under Xvfb.
+          printf '#!/usr/bin/env bash\nexec xvfb-run -a "%s/squashfs-root/AppRun" "$@"\n' "$PWD" > mscore-xvfb
+          chmod +x mscore-xvfb
+          echo "MUSESCORE_BIN=$PWD/mscore-xvfb" >> "$GITHUB_ENV"
+
+      - name: MuseScore smoke test
+        run: |
+          "$MUSESCORE_BIN" --version
+          printf '%s' '<?xml version="1.0"?><score-partwise version="4.0"><part-list><score-part id="P1"><part-name>T</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes><note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>whole</type></note></measure></part></score-partwise>' > smoke.musicxml
+          "$MUSESCORE_BIN" -o smoke.mid smoke.musicxml && ls -l smoke.mid
+
       - name: Sync tools environment
         working-directory: tools
         run: uv sync --python 3.11 --extra dev
 
-      - name: Run test suite
-        run: tools/.venv/bin/pytest -v
+      - name: Run synthetic end-to-end pipeline
+        run: tools/.venv/bin/pytest -v -m e2e

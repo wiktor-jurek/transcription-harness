@@ -177,7 +177,9 @@ def test_guitar_weirdness_detectors() -> None:
     assert "duplicate_string_chord" in codes
     assert "retrigger_stutter" in codes
     assert "string_hop" in codes
-    assert "crowded_chord" in codes
+    # 5 notes is a legal guitar chord (one per string); the impossible part of this fixture is the doubled
+    # string 1, which duplicate_string_chord reports. crowded_chord is reserved for > 6 notes.
+    assert "crowded_chord" not in codes
     assert "fret_whiplash" in codes
     assert "empty_interior_bar" in codes
     assert "ending_stub_bar" in codes
@@ -267,7 +269,10 @@ def test_anti_spiral_stop_gate_rules() -> None:
 
 
 def test_cli_idempotent_pass_tracking_and_budget_stop(tmp_path: Path) -> None:
+    from verification_evidence import fingerprint, render_evidence
+
     bundle = tmp_path / "mini-bundle"
+    (bundle / "audio").mkdir(parents=True)
     (bundle / "extracted").mkdir(parents=True)
     (bundle / "score").mkdir(parents=True)
     (bundle / "renders").mkdir(parents=True)
@@ -280,15 +285,31 @@ def test_cli_idempotent_pass_tracking_and_budget_stop(tmp_path: Path) -> None:
         [], [], [], [],
     ]
     quant, manifest = _make_score([bar, bar])
+    (bundle / "audio" / "full_44k_mono.wav").write_bytes(b"RIFF-orig")
+    (bundle / "score" / "mini-bundle.musicxml").write_text("<score-partwise/>", encoding="utf-8")
+    (bundle / "score" / "mini-bundle.mscz").write_bytes(b"PK-mscz")
+    (bundle / "renders" / "mini-bundle_rendered.mid").write_bytes(b"MThd")
+    (bundle / "renders" / "mini-bundle_rendered.wav").write_bytes(b"RIFF-ren")
     save_manifest(bundle, manifest)
     (bundle / "extracted" / "quantized_measures.json").write_text(json.dumps(quant), encoding="utf-8")
-    (bundle / "renders" / "verification_report.json").write_text(
-        json.dumps(_clean_verification_report(2)), encoding="utf-8"
-    )
+
+    def refresh_verification() -> None:
+        ver = _clean_verification_report(2)
+        ver["evidence"] = {
+            "source": "audio/full_44k_mono.wav",
+            "source_sha256": fingerprint(bundle / "audio" / "full_44k_mono.wav"),
+            "mix_sha256": fingerprint(bundle / "audio" / "full_44k_mono.wav"),
+            "render": render_evidence(bundle),
+            "render_current": True,
+            "extraction_source_current": True,
+        }
+        (bundle / "renders" / "verification_report.json").write_text(json.dumps(ver), encoding="utf-8")
+
+    refresh_verification()
 
     def run_review(*extra: str) -> dict[str, Any]:
         res = subprocess.run(
-            [sys.executable, str(TOOLS_DIR / "review_score.py"), str(bundle), "--json", *extra],
+            [sys.executable, str(TOOLS_DIR / "review_score.py"), str(bundle), "--json", "--full", *extra],
             capture_output=True,
             text=True,
             check=True,
@@ -314,6 +335,7 @@ def test_cli_idempotent_pass_tracking_and_budget_stop(tmp_path: Path) -> None:
         ],
     }
     (bundle / "score" / "patches.json").write_text(json.dumps(patches_1), encoding="utf-8")
+    refresh_verification()
     r1 = run_review()
     assert r1["stop_gate"]["passes_used"] == 1
     assert r1["delta_from_previous"] > 0
@@ -327,6 +349,7 @@ def test_cli_idempotent_pass_tracking_and_budget_stop(tmp_path: Path) -> None:
         ],
     }
     (bundle / "score" / "patches.json").write_text(json.dumps(patches_2), encoding="utf-8")
+    refresh_verification()
     r2 = run_review()
     assert r2["stop_gate"]["passes_used"] == 2
     assert r2["stop_gate"]["should_stop"] is True

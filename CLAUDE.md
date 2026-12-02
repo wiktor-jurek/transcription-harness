@@ -1,1 +1,3 @@
-See [AGENTS.md](./AGENTS.md) for the first-contact entrypoint, skill collection (`.agents/skills/`), transcription invariants, and tool commands.
+@AGENTS.md
+
+Skills are also symlinked under `.claude/skills/` -> `.agents/skills/` for native Claude Code discovery.

@@ -48,7 +48,7 @@ def test_key_normalization_and_fifths() -> None:
 
 
 def test_krumhansl_schmuckler_key_estimation() -> None:
-    # Written pitch classes from Farewell to Whalley Range (F# minor in DADGAD)
+    # Written pitch classes of an F# minor DADGAD tune
     pcs = {"B": 62, "A": 45, "C#": 42, "F#": 41, "E": 37, "D": 22, "G#": 6}
     cands = estimate_key_candidates(pcs, top_k=3)
     top_keys = [c["key"] for c in cands]

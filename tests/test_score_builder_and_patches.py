@@ -205,3 +205,28 @@ def test_patch_score_snapshot_and_restore(tmp_path: Path) -> None:
     assert '"patches": []' in (bundle / "score" / "patches.json").read_text(encoding="utf-8")
     assert not (bundle / "renders" / "extra.png").exists()
     assert '"slug": "snap-demo"' in (bundle / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_player_confirmed_dadgad_chord_survives_engraving(tmp_path):
+    data = _synthetic_quant_data()
+    patch = {"op": "replace_slot", "confirmed_tab": True, "measure": 1, "slot": 1, "notes": [
+        {"pitch": "A2", "string": 5, "fret": 0, "dur_slots": 5},
+        {"pitch": "A3", "string": 4, "fret": 7},
+        {"pitch": "B3", "string": 3, "fret": 4},
+    ]}
+    xml = tmp_path / "tab.musicxml"
+    def audit(notes):
+        corrected, _ = apply_patches(data, {"patches": [dict(patch, notes=notes)]})
+        tree = build_musicxml(corrected, title="Grip", composer="", key_name="F#m", layout="guitar-linked-tab")
+        tree.write(xml, encoding="utf-8")
+        return audit_musicxml(xml, confirmed_shapes=[patch])
+
+    assert audit(patch["notes"])["status"] == "pass"
+    bass, middle, high = patch["notes"]
+    for wrong in (
+        [bass, dict(middle, string=2, fret=0), high],
+        [bass, dict(middle, pitch="G#3"), high],
+        [bass, {"pitch": "G#3", "string": 3, "fret": 1}, dict(high, string=2, fret=2),
+         {"pitch": "E4", "string": 1, "fret": 2}],
+    ):
+        assert any("Confirmed TAB mismatch" in e for e in audit(wrong)["errors"])

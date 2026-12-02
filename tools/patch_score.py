@@ -5,7 +5,6 @@ and run monotonic hill-climbing patch trials (`try-patch`) gated by closed-loop 
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import shutil
 import subprocess
@@ -19,6 +18,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from manifest import emit_error, emit_json, load_manifest, save_manifest
+from verification_evidence import verification_is_current
 from score_ir import (
     apply_patches,
     default_patches_doc,
@@ -67,16 +67,29 @@ def _parse_patch_arg(raw_spec: str) -> list[dict[str, Any]]:
     return parsed if isinstance(parsed, list) else [parsed]
 
 
-def _run_rebuild_and_verify(bundle: Path) -> tuple[bool, dict[str, Any]]:
+def _run_rebuild_and_verify(bundle: Path, *, audio_only: bool = False) -> tuple[bool, dict[str, Any]]:
     """Deterministically run build_score -> render_verify -> verify_score and return report."""
     py = sys.executable
     for script in ("build_score.py", "render_verify.py", "verify_score.py"):
-        cmd = [py, str(TOOLS_DIR / script), str(bundle)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        cmd = [py, str(TOOLS_DIR / script), str(bundle), "--json"]
+        if script == "render_verify.py" and audio_only:
+            cmd.append("--audio-only")
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            return False, {"error": f"{script} timed out after 180s"}
         # verify_score returns 0 for pass/warn and 1 for fail
         if res.returncode != 0 and script != "verify_score.py":
             return False, {"error": f"{script} failed: {res.stderr[-400:] or res.stdout[-400:]}"}
-    return True, _load_verification_report(bundle)
+    # Read the saved report rather than stdout: `verify_score.py --json` prints only a compact summary.
+    report_path = bundle / "renders" / "verification_report.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    except json.JSONDecodeError:
+        report = {}
+    if not verification_is_current(bundle, report) or not report.get("evidence", {}).get("render_current"):
+        return False, {"error": f"Verifier did not produce current evidence: {res.stderr[-400:]}"}
+    return True, report
 
 
 def _snapshot_bundle_state(bundle: Path, snap_root: Path) -> None:
@@ -110,13 +123,25 @@ def _extract_scores(report: dict[str, Any], affected_bars: set[int]) -> dict[str
     rows = {int(r["measure"]): r for r in audio.get("measures", [])}
     aff_pe = [float(rows[m]["pitch_exact_similarity"]) for m in affected_bars if m in rows]
     aff_ch = [float(rows[m]["chroma_similarity"]) for m in affected_bars if m in rows]
+    aff_onset = [float(rows[m]["onset_similarity"]) for m in affected_bars if m in rows]
     return {
         "global_pitch_exact": float(summ.get("mean_pitch_exact_similarity", 0.0)),
         "global_chroma": float(summ.get("mean_chroma_similarity", 0.0)),
         "global_onset": float(summ.get("mean_onset_similarity", 0.0)),
         "affected_pitch_exact": float(sum(aff_pe) / len(aff_pe)) if aff_pe else float(summ.get("mean_pitch_exact_similarity", 0.0)),
         "affected_chroma": float(sum(aff_ch) / len(aff_ch)) if aff_ch else float(summ.get("mean_chroma_similarity", 0.0)),
+        "affected_onset": float(sum(aff_onset) / len(aff_onset)) if aff_onset else float(summ.get("mean_onset_similarity", 0.0)),
+        "dtw_gap": float(summ.get("dtw_vs_linear_gap", 0.0)),
     }
+
+
+def _has_current_audio(bundle: Path, report: dict[str, Any]) -> bool:
+    return bool(
+        report.get("evidence", {}).get("render_current")
+        and report.get("evidence", {}).get("extraction_source_current")
+        and report.get("audio_roundtrip", {}).get("measures")
+        and verification_is_current(bundle, report)
+    )
 
 
 def main() -> int:
@@ -141,6 +166,16 @@ def main() -> int:
     p_try.add_argument("--patch", required=True, help="JSON object, JSON array of patches, or @path/to/patches.json")
     p_try.add_argument("--min-gain", type=float, default=-0.002, help="Minimum affected pitch_exact delta required to accept (default: -0.002)")
     p_try.add_argument("--force-keep", action="store_true", help="Keep patch even if score regresses")
+    p_try.add_argument(
+        "--per-bar",
+        action="store_true",
+        help="Batch mode: test multi-measure patches in one render/verify pass and keep only measures that do not regress",
+    )
+    p_try.add_argument(
+        "--full-render",
+        action="store_true",
+        help="Also re-render PNGs/PDF/opening_ab.mp3 during try-patch (default uses fast --audio-only)",
+    )
     p_try.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_list = sub.add_parser("list", help="List current patches in score/patches.json")
@@ -282,36 +317,93 @@ def main() -> int:
 
         affected = {int(op["measure"]) for op in new_ops if "measure" in op}
         affected.update(int(op["to_measure"]) for op in new_ops if "to_measure" in op)
+        audio_only = not bool(args.full_render)
 
         # Ensure baseline verification report exists
         base_report = _load_verification_report(bundle)
-        if not base_report or not base_report.get("audio_roundtrip", {}).get("measures"):
-            ok, base_report = _run_rebuild_and_verify(bundle)
-            if not ok:
-                emit_error(f"Baseline build/verify failed: {base_report.get('error')}", as_json=args.json)
+        if not _has_current_audio(bundle, base_report):
+            ok, base_report = _run_rebuild_and_verify(bundle, audio_only=audio_only)
+            if not ok or not _has_current_audio(bundle, base_report):
+                emit_error(f"Baseline build/verify has no usable audio evidence: {base_report.get('error', '')}", as_json=args.json)
                 return 1
         base_scores = _extract_scores(base_report, affected)
+        base_rows = {int(r["measure"]): r for r in base_report.get("audio_roundtrip", {}).get("measures", [])}
 
         # Snapshot score/, renders/, and manifest.json so rollback is instant (no 2nd MuseScore render)
         orig_doc = load_patches(bundle)
         cand_doc = {"version": orig_doc.get("version", 1), "patches": [*orig_doc["patches"], *new_ops]}
+        kept_measures: list[int] = []
+        dropped_measures: list[int] = []
         with tempfile.TemporaryDirectory(prefix="t3_patch_snap_") as snap_tmp:
             snap_root = Path(snap_tmp)
             _snapshot_bundle_state(bundle, snap_root)
             save_patches(bundle, cand_doc)
 
-            ok, new_report = _run_rebuild_and_verify(bundle)
+            ok, new_report = _run_rebuild_and_verify(bundle, audio_only=audio_only)
             if not ok:
                 _restore_bundle_state(bundle, snap_root)
                 emit_error(f"Candidate patch broke build/render: {new_report.get('error')}", as_json=args.json)
                 return 1
 
+            def _op_measures(op: dict[str, Any]) -> set[int]:
+                ms: set[int] = set()
+                if "measure" in op:
+                    ms.add(int(op["measure"]))
+                if "to_measure" in op:
+                    ms.add(int(op["to_measure"]))
+                return ms
+
+            # Optional per-bar selective batch acceptance (for independent multi-bar fixes in one pass)
+            if args.per_bar and len(affected) >= 2 and not args.force_keep:
+                new_rows = {int(r["measure"]): r for r in new_report.get("audio_roundtrip", {}).get("measures", [])}
+                for m_num in sorted(affected):
+                    br = base_rows.get(m_num)
+                    nr = new_rows.get(m_num)
+                    if not br or not nr:
+                        kept_measures.append(m_num)
+                        continue
+                    m_pe_delta = float(nr["pitch_exact_similarity"]) - float(br["pitch_exact_similarity"])
+                    m_onset_ok = float(nr["onset_similarity"]) >= float(br["onset_similarity"]) - 0.02
+                    if m_pe_delta >= args.min_gain and m_onset_ok:
+                        kept_measures.append(m_num)
+                    else:
+                        dropped_measures.append(m_num)
+
+                if dropped_measures and kept_measures:
+                    kept_set = set(kept_measures)
+                    filtered_ops = [op for op in new_ops if _op_measures(op).issubset(kept_set)]
+                    if filtered_ops:
+                        cand_doc = {"version": orig_doc.get("version", 1), "patches": [*orig_doc["patches"], *filtered_ops]}
+                        save_patches(bundle, cand_doc)
+                        ok, new_report = _run_rebuild_and_verify(bundle, audio_only=audio_only)
+                        if not ok:
+                            _restore_bundle_state(bundle, snap_root)
+                            emit_error(f"Filtered batch patch broke build/render: {new_report.get('error')}", as_json=args.json)
+                            return 1
+                        affected = kept_set
+                        base_scores = _extract_scores(base_report, affected)
+                elif dropped_measures and not kept_measures:
+                    # Every bar regressed -> fall through to rollback below
+                    pass
+
             new_scores = _extract_scores(new_report, affected)
-            xml_ok = new_report.get("musicxml", {}).get("status") != "fail"
             aff_delta = round(new_scores["affected_pitch_exact"] - base_scores["affected_pitch_exact"], 4)
             glob_delta = round(new_scores["global_pitch_exact"] - base_scores["global_pitch_exact"], 4)
 
-            accepted = args.force_keep or (xml_ok and aff_delta >= args.min_gain and glob_delta >= -0.003)
+            base_offsets = base_report.get("midi_alignment", {}).get("stats", {}).get("offset_mismatch_count", 0)
+            new_offsets = new_report.get("midi_alignment", {}).get("stats", {}).get("offset_mismatch_count", 0)
+            safety_checks = new_report.get("status") != "fail" and _has_current_audio(bundle, new_report)
+            timing_preserved = (
+                new_scores["global_onset"] >= base_scores["global_onset"] - 0.01
+                and new_scores["affected_onset"] >= base_scores["affected_onset"] - 0.02
+                and new_scores["dtw_gap"] <= base_scores["dtw_gap"] + 0.01
+                and new_offsets <= base_offsets
+            )
+            accepted = safety_checks and timing_preserved and (
+                args.force_keep or (aff_delta >= args.min_gain and glob_delta >= -0.003)
+            )
+            if args.per_bar and dropped_measures and not kept_measures:
+                accepted = False
             rolled_back = False
             if not accepted:
                 _restore_bundle_state(bundle, snap_root)
@@ -325,7 +417,10 @@ def main() -> int:
             "status": "accepted" if accepted else "rolled_back",
             "accepted": accepted,
             "rolled_back": rolled_back,
+            "audio_only": audio_only,
             "affected_measures": sorted(affected),
+            "kept_measures": kept_measures if args.per_bar else (sorted(affected) if accepted else []),
+            "dropped_measures": dropped_measures if args.per_bar else ([] if accepted else sorted(affected)),
             "baseline": base_scores,
             "candidate": new_scores,
             "delta_affected_pitch_exact": aff_delta,

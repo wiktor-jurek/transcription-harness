@@ -408,8 +408,21 @@ def split_duration_to_xml(dur_divs: int, divisions: int = 2) -> list[tuple[int, 
             (2, "eighth", False),
             (1, "16th", False),
         ]
+    elif divisions in (3, 6):
+        types = [(4.0, "whole"), (2.0, "half"), (1.0, "quarter"), (0.5, "eighth"), (0.25, "16th")]
+        table = []
+        triplets = []
+        for quarters, name in types:
+            for stretch, dotted in ((1.5, True), (1.0, False)):
+                nominal = quarters * stretch * divisions
+                if nominal.is_integer():
+                    table.append((int(nominal), name, dotted))
+            triplet = quarters * divisions * 2 / 3
+            if triplet.is_integer() and triplet > 0:
+                triplets.append((int(triplet), name, False))
+        table = sorted(table, reverse=True) + triplets
     else:
-        raise ValueError(f"Unsupported MusicXML divisions={divisions}; expected 2 or 4")
+        raise ValueError(f"Unsupported MusicXML divisions={divisions}")
 
     chunks: list[tuple[int, str, bool]] = []
     rem = dur_divs
@@ -434,17 +447,225 @@ def parse_meter(meter_str: str) -> tuple[int, int]:
 
 def slots_per_measure(meter_num: int, meter_den: int, subdivision: int = 8) -> int:
     """Number of grid slots per bar for subdivision=8 (eighths) or 16 (sixteenths)."""
-    if subdivision not in (8, 16):
-        raise ValueError(f"Unsupported subdivision={subdivision}; expected 8 or 16")
+    if subdivision not in (8, 12, 16, 24):
+        raise ValueError(f"Unsupported subdivision={subdivision}; expected 8, 12, 16 or 24")
     val = meter_num * (subdivision / meter_den)
     if abs(val - round(val)) > 1e-6:
         raise ValueError(f"Meter {meter_num}/{meter_den} does not divide evenly into 1/{subdivision} slots")
     return int(round(val))
 
 
+def single_glyph_span(pos: int, span: int, group: int, divisions: int, bar: int) -> int:
+    """Longest prefix of a sustained note, starting at `pos`, that convention writes as ONE note value.
+
+    Units are grid slots/divisions throughout; `group` is one beat (group) and `bar` the bar length. Returns 0
+    when the note should stay tied beat by beat. Rules: it must start on a beat, cover >= 2 beats, map to a
+    single (optionally dotted) value, and not hide the middle of an even-beat bar unless it starts the bar
+    (4/4: half on 1 or 3, dotted half / whole from 1; 6/8, 9/8: dotted half on a beat; 12/8: on groups 1 and 3).
+    """
+    if group <= 0 or pos % group or span < 2 * group:
+        return 0
+    beat, beats_in_bar = pos // group, bar // group
+    for k in range(min(span // group, beats_in_bar - beat), 1, -1):
+        mid = beats_in_bar // 2
+        if beats_in_bar % 2 == 0 and beats_in_bar >= 4 and beat != 0 and beat < mid < beat + k:
+            continue
+        if len(split_duration_to_xml(k * group, divisions)) == 1:
+            return k * group
+    return 0
+
+
 def beat_group_slots(meter_num: int, meter_den: int, subdivision: int = 8) -> int:
     """Default beaming/beat-group size in grid slots (e.g., 3 eighths in 9/8 or 6/8; 2 eighths in 4/4)."""
-    scale = subdivision // 8  # 1 for 8th grid, 2 for 16th grid
     if meter_den == 8 and meter_num % 3 == 0:
-        return 3 * scale
-    return 2 * scale
+        return int(3 * subdivision / 8)
+    return subdivision // 4
+
+
+# Chord quality templates: (musicxml_kind, display_suffix, intervals_from_root, complexity_penalty)
+CHORD_TEMPLATES: list[tuple[str, str, tuple[int, ...], float]] = [
+    ("major", "", (0, 4, 7), 0.0),
+    ("minor", "m", (0, 3, 7), 0.0),
+    ("dominant", "7", (0, 4, 7, 10), 0.16),
+    ("minor-seventh", "m7", (0, 3, 7, 10), 0.18),
+    ("major-seventh", "maj7", (0, 4, 7, 11), 0.22),
+    ("suspended-fourth", "sus4", (0, 5, 7), 0.20),
+    ("suspended-second", "sus2", (0, 2, 7), 0.20),
+    ("power", "5", (0, 7), 0.24),
+    ("diminished", "dim", (0, 3, 6), 0.22),
+]
+
+# Standard EADGBE idiomatic open / low-position voicings: chord_name -> {string_1to6: fret}
+OPEN_GUITAR_SHAPES: dict[str, dict[int, int]] = {
+    "G": {6: 3, 5: 2, 4: 0, 3: 0, 2: 0, 1: 3},
+    "C": {5: 3, 4: 2, 3: 0, 2: 1, 1: 0},
+    "D": {4: 0, 3: 2, 2: 3, 1: 2},
+    "Em": {6: 0, 5: 2, 4: 2, 3: 0, 2: 0, 1: 0},
+    "Am": {5: 0, 4: 2, 3: 2, 2: 1, 1: 0},
+    "E": {6: 0, 5: 2, 4: 2, 3: 1, 2: 0, 1: 0},
+    "A": {5: 0, 4: 2, 3: 2, 2: 2, 1: 0},
+    "Dm": {4: 0, 3: 2, 2: 3, 1: 1},
+    "F": {6: 1, 5: 3, 4: 3, 3: 2, 2: 1, 1: 1},
+    "Bm": {5: 2, 4: 4, 3: 4, 2: 3, 1: 2},
+    "A7": {5: 0, 4: 2, 3: 0, 2: 2, 1: 0},
+    "D7": {4: 0, 3: 2, 2: 1, 1: 2},
+    "E7": {6: 0, 5: 2, 4: 0, 3: 1, 2: 0, 1: 0},
+    "G7": {6: 3, 5: 2, 4: 0, 3: 0, 2: 0, 1: 1},
+    "C7": {5: 3, 4: 2, 3: 3, 2: 1, 1: 0},
+    "B7": {5: 2, 4: 1, 3: 2, 2: 0, 1: 2},
+    "Am7": {5: 0, 4: 2, 3: 0, 2: 1, 1: 0},
+    "Em7": {6: 0, 5: 2, 4: 2, 3: 0, 2: 3, 1: 0},
+    "Dm7": {4: 0, 3: 2, 2: 1, 1: 1},
+    "G/B": {5: 2, 4: 0, 3: 0, 2: 0, 1: 3},
+    "D/F#": {6: 2, 4: 0, 3: 2, 2: 3, 1: 2},
+    "C/G": {6: 3, 5: 3, 4: 2, 3: 0, 2: 1, 1: 0},
+}
+
+
+def detect_chord_symbol(
+    pc_weights: Mapping[int, float],
+    bass_pc: int | None = None,
+    key_name: str = "C",
+) -> dict[str, object] | None:
+    """Infer the best MusicXML chord symbol from weighted pitch classes (0=C..11=B).
+
+    Returns dict with keys: root_step, root_alter, kind, suffix, text, bass_step, bass_alter, score.
+    """
+    total = sum(float(v) for v in pc_weights.values() if float(v) > 0)
+    if total <= 0:
+        return None
+
+    _canon, _fifths, _mode, use_flats = key_to_fifths_and_mode(key_name)
+    diatonic = diatonic_pitch_classes(key_name)
+    spell_table = FLAT_SPELL if use_flats else SHARP_SPELL
+
+    best_score = -1e9
+    best: dict[str, object] | None = None
+
+    for root in range(12):
+        for xml_kind, suffix, intervals, comp_pen in CHORD_TEMPLATES:
+            tones = {(root + iv) % 12 for iv in intervals}
+            matched = sum(float(pc_weights.get(pc, 0.0)) for pc in tones)
+            coverage = matched / total
+            # Reward distinct chord tones actually present (prevents 1-note power chords beating full triads)
+            present_tones = sum(1 for pc in tones if float(pc_weights.get(pc, 0.0)) > 0.08 * total)
+            completeness = present_tones / len(tones)
+            # Strong bonus when the bass pitch is the chord root (or a chord tone for slash chords)
+            bass_bonus = 0.0
+            if bass_pc is not None:
+                if bass_pc == root:
+                    bass_bonus = 0.24
+                elif bass_pc in tones:
+                    bass_bonus = 0.08
+                else:
+                    bass_bonus = -0.14
+            # Gentle diatonic preference so strummy songs spell G/C/D/Em/Am cleanly over accidental ghosts
+            diatonic_bonus = 0.10 if tones.issubset(diatonic) else -0.05
+            score = 0.68 * coverage + 0.24 * completeness + bass_bonus + diatonic_bonus - comp_pen
+            if score > best_score:
+                best_score = score
+                r_step, r_alter = spell_table[root]
+                r_str = r_step + ("#" if r_alter == 1 else ("b" if r_alter == -1 else ""))
+                # Add slash bass only for clear first/second inversions on triads
+                bass_step: str | None = None
+                bass_alter = 0
+                text = f"{r_str}{suffix}"
+                if (
+                    bass_pc is not None
+                    and bass_pc != root
+                    and bass_pc in tones
+                    and xml_kind in ("major", "minor")
+                    and float(pc_weights.get(bass_pc, 0.0)) >= 0.30 * total
+                ):
+                    b_step, b_alt = spell_table[bass_pc]
+                    b_str = b_step + ("#" if b_alt == 1 else ("b" if b_alt == -1 else ""))
+                    bass_step, bass_alter = b_step, b_alt
+                    text = f"{r_str}{suffix}/{b_str}"
+                best = {
+                    "root_pc": root,
+                    "root_step": r_step,
+                    "root_alter": r_alter,
+                    "kind": xml_kind,
+                    "suffix": suffix,
+                    "text": text,
+                    "bass_step": bass_step,
+                    "bass_alter": bass_alter,
+                    "chord_pcs": sorted(tones),
+                    "score": round(float(score), 4),
+                }
+
+    if best is None or float(best["score"]) < 0.45:
+        return None
+    return best
+
+
+def infer_measure_chords(
+    measures: list[dict[str, object]],
+    key_name: str = "C",
+) -> dict[tuple[int, int], dict[str, object]]:
+    """Infer chord symbols keyed by (measure_number, slot_index_0based) for a piece.
+
+    Evaluates each bar as a whole and also checks if beats 3-4 clearly shift to a new chord,
+    suppressing redundant repeats when the chord matches the previous harmony.
+    """
+    raw_spans: list[tuple[int, int, dict[str, object] | None]] = []
+
+    def _window_chord(slots_slice: list[dict[str, object]]) -> dict[str, object] | None:
+        pc_w: dict[int, float] = {}
+        bass_votes: dict[int, float] = {}
+        for idx, sl in enumerate(slots_slice):
+            notes = sl.get("notes", [])  # type: ignore[assignment]
+            if not notes:
+                continue
+            notes_sorted = sorted(notes, key=lambda n: int(n["written_midi"]))  # type: ignore[index]
+            beat_w = 1.4 if idx == 0 else 1.0
+            for j, n in enumerate(notes_sorted):
+                midi = int(n["written_midi"])  # type: ignore[index]
+                amp = float(n.get("amplitude", 0.6))  # type: ignore[union-attr]
+                dur = min(4.0, float(n.get("dur_slots", 1)))  # type: ignore[union-attr]
+                w = amp * (0.6 + 0.25 * dur) * beat_w * (1.5 if j == 0 else 1.0)
+                pc = midi % 12
+                pc_w[pc] = pc_w.get(pc, 0.0) + w
+                if j == 0 and midi <= 55:
+                    bass_votes[pc] = bass_votes.get(pc, 0.0) + w * (1.6 if idx == 0 else 1.0)
+        if not pc_w:
+            return None
+        bass_pc = max(bass_votes.items(), key=lambda kv: kv[1])[0] if bass_votes else None
+        return detect_chord_symbol(pc_w, bass_pc=bass_pc, key_name=key_name)
+
+    for m in measures:
+        m_num = int(m["measure"])  # type: ignore[arg-type]
+        slots: list[dict[str, object]] = m.get("slots", [])  # type: ignore[assignment]
+        if not slots:
+            continue
+        half = len(slots) // 2
+        whole_c = _window_chord(slots)
+        if half >= 2:
+            c1 = _window_chord(slots[:half])
+            c2 = _window_chord(slots[half:])
+            # Emit a mid-bar chord change only when both halves are confident, distinct, and clearly beat whole-bar fit
+            if (
+                c1
+                and c2
+                and c1["text"] != c2["text"]
+                and float(c1["score"]) >= 0.78
+                and float(c2["score"]) >= 0.78
+                and whole_c is not None
+                and (0.5 * (float(c1["score"]) + float(c2["score"])) - float(whole_c["score"])) >= 0.14
+            ):
+                raw_spans.append((m_num, 0, c1))
+                raw_spans.append((m_num, half, c2))
+                continue
+        raw_spans.append((m_num, 0, whole_c))
+
+    # Deduplicate consecutive identical chord labels so sheet music stays clean
+    chords: dict[tuple[int, int], dict[str, object]] = {}
+    last_text: str | None = None
+    for m_num, s_idx, ch in raw_spans:
+        if ch is None:
+            continue
+        text = str(ch["text"])
+        if text != last_text:
+            chords[(m_num, s_idx)] = ch
+            last_text = text
+    return chords

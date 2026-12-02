@@ -50,18 +50,22 @@ Clone the repo and run the setup script, health check, and test suite:
 ```bash
 git clone https://github.com/wiktor-jurek/transcription-harness.git
 cd transcription-harness
-./tools/setup.sh
-tools/.venv/bin/python tools/doctor.py
+./tools/setup.sh          # add --full for beat-this, fingering model, RoFormer, transkun, MediaPipe
+./th doctor
 tools/.venv/bin/pytest
 ```
 
-`./tools/setup.sh` clones [`lenborje/musescore-mcp`](https://github.com/lenborje/musescore-mcp) into `mcp/musescore-mcp/`, installs the `musescore-mcp` CLI and MuseScore 4 QML plugin, writes a local `mcp/mcp-config.json`, and creates `tools/.venv` on Python 3.11.
+`./tools/setup.sh` checks out [`lenborje/musescore-mcp`](https://github.com/lenborje/musescore-mcp) at a pinned commit into `mcp/musescore-mcp/`, installs the `musescore-mcp` CLI and MuseScore 4 QML plugin, writes a local `mcp/mcp-config.json`, and creates `tools/.venv` on Python 3.11. To add a single extra later (for example Demucs stems), run `cd tools && uv sync --inexact --extra stems`.
 
-For multi-instrument mixes that need Demucs stem separation, install the optional `stems` extra:
+Every step runs through the `./th` launcher at the repo root. You don't need to activate the venv, and each command is logged to the bundle's `run_log.jsonl`:
 
 ```bash
-cd tools && uv sync --python 3.11 --extra stems
+./th status                          # media waiting in ingest/ and every bundle's stage
+./th status transcriptions/<slug>    # stage, blockers, and the exact next command
+./th ship transcriptions/<slug>      # delivery gate
 ```
+
+`./th status --json` is the state machine an agent follows. It returns a runnable `next_command`, `alternatives`, a `user_prompt` when only the user can decide (an ambiguous meter, a dropped take), a `skip_command` for optional steps, and the intake facts that are still unconfirmed. Thresholds and verdicts are defined once, in `tools/policy.py`.
 
 Drop a `.mp4`, `.mov`, `.mp3`, `.wav`, `.m4a`, or `.flac` file into `ingest/`, open this repository in your coding agent (Claude Code, T3 Code, Codex, Cursor), and prompt:
 
@@ -71,11 +75,26 @@ I dropped a recording into ingest/. Walk me through the intake questions from AG
 
 Each piece goes into a gitignored folder under `transcriptions/<slug>/` with the source media, WAV, extracted notes, `.musicxml`, `.mscz`, `.pdf`, PNG renders, and verification reports.
 
+### MCP server
+
+MCP clients can drive the same loop as typed tools (`workspace_status`, `bundle_status`, `init_bundle`, `run_stage`, `score_view`, `try_patch`, `view_image`, `record_audition`, `skip_step`, `ship`, `eval_run`):
+
+```bash
+claude mcp add transcription-harness -- "$PWD/th" serve
+codex mcp add transcription-harness -- "$PWD/th" serve
+```
+
+Other clients can use the JSON in [`mcp/mcp-config.example.json`](mcp/mcp-config.example.json). Antigravity picks up `AGENTS.md`, `.agents/skills/` and the `/transcribe` workflow in `.agents/workflows/`.
+
+### Evaluating agents
+
+`tools/synth_fixture.py` renders known-answer recordings (a 3/4 waltz in G, a 4/4 march in D) with ground-truth notes. `./th eval transcriptions/<slug> --truth <truth.json>` grades a finished run on outcome, wasted loops, audition honesty, meter/key recovery and note F1. [`evals/run_agent_eval.sh`](evals/README.md) runs a headless agent (Claude Code, Codex, or a custom command) end to end on a fixture and grades it. `pytest -m e2e` runs the same fixture through `./th status` alone, with no agent.
+
 ## Performance and limits
 
 Solo acoustic or electric guitar, bass, ukulele, and monophonic instruments (tin whistle, flute, fiddle, voice) work well directly. Solo piano, steady drum grooves, and clean 2-4 piece band mixes (with `--stems`) usually need a round or two of patching. Dense classical piano, jazz drums with brushes or ghost notes, heavily ornamented winds, full orchestral mixes, triplets, and mid-song meter changes push past the built-in 1/8 and 1/16 single-part extractors; for those, `.agents/skills/extend-harness/SKILL.md` points the agent toward specialized models like `Transkun`, `RMVPE`, `ADTOF`, or `BS-RoFormer`.
 
-On Apple Silicon, a one-minute clip takes roughly 20-45 seconds of local compute for WAV extraction, note extraction, MuseScore CLI rendering, and DTW verification (plus 30-60 seconds if Demucs runs). Because `score_view.txt` fits a 25-bar tune into ~800 tokens instead of ~25k for raw JSON, agent context stays light. `review_score.py` stops the polish loop once a score reaches 85/100 with no high-severity issues, after two polish passes, or if a pass gains fewer than 3 points, so runs normally finish in 1-3 patch rounds.
+On Apple Silicon, a one-minute clip takes roughly 20-45 seconds of local compute for WAV extraction, note extraction, MuseScore CLI rendering, and DTW verification (plus 30-60 seconds if Demucs runs). Because `score_view.txt` fits a 25-bar tune into ~800 tokens instead of ~25k for raw JSON, agent context stays light. The stop gate in `tools/policy.py` ends polishing once a score is good enough, after a small pass budget, or when a pass stops gaining, so runs normally finish in 1-3 patch rounds.
 
 ## Pipeline
 
@@ -103,19 +122,22 @@ Headless CLI rendering and verification work without opening MuseScore. To edit 
 1. Quit and reopen MuseScore Studio 4 after running `./tools/setup.sh` so it loads the QML plugin.
 2. Open `Plugins > Manage plugins` and enable `MuseScore API Server`.
 3. Open a score, then click `Plugins > MuseScore API Server`.
-4. Confirm the connection with `tools/.venv/bin/python tools/doctor.py` and register `mcp/mcp-config.json` (see `mcp/mcp-config.example.json`, or run `claude mcp add musescore -- musescore-mcp`).
+4. Confirm the connection with `./th mcp ping` and register `mcp/mcp-config.json` (see `mcp/mcp-config.example.json`, or run `claude mcp add musescore -- musescore-mcp`).
 
 ## Repo layout
 
 | Path | Contents |
 | --- | --- |
-| `AGENTS.md` | Agent entrypoint, intake prompt, and pipeline invariants |
+| `th` | Launcher for the `th` CLI (state machine, stage dispatch, MCP server, evals) |
+| `AGENTS.md` | Agent entrypoint: the `./th` loop and invariants |
 | `CLAUDE.md` | Pointer to `AGENTS.md` for Claude Code |
 | `.agents/skills/` | Stage skills (`transcribe`, `setup-harness`, `musical-intake`, `audio-video-extraction`, `musescore-engraving`, `extend-harness`) |
+| `.agents/workflows/` | Antigravity `/transcribe` workflow |
+| `evals/` | Headless agent eval runner on synthetic known-answer fixtures |
 | `ingest/` | Drop-box folder for incoming audio or video files |
 | `tools/` | Theory, manifest, Score IR, pluggable backends, patch CLI, MusicXML builder, MuseScore CLI renderer, verifier, rubric reviewer, measure inspector, and MCP bridge |
-| `tests/` | `pytest` unit suite and optional golden-bundle regression check (configured via `pytest.ini`) |
-| `mcp/` | Example MCP client config; `./tools/setup.sh` clones `lenborje/musescore-mcp` here |
+| `tests/` | `pytest` unit and contract suite, `-m e2e` synthetic end-to-end run, and optional golden-bundle regression check |
+| `mcp/` | Example MCP client config; `./tools/setup.sh` checks out `lenborje/musescore-mcp` here |
 | `transcriptions/` | Local per-piece bundles (gitignored) |
 | `docs/` | Architecture (`ARCHITECTURE.md`), ADRs (`DECISIONS.md`), glossary (`CONTEXT.md`), and demo assets (`assets/`) |
 

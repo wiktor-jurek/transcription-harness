@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Repo-root launcher for the transcription harness CLI (`./th status`, `./th ship`, ...).
+# Works without activating the venv; every command `th status` prints is runnable as-is from the repo root.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY="$ROOT/tools/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+  echo "th: $PY not found. Run ./tools/setup.sh first (see .agents/skills/setup-harness/SKILL.md)." >&2
+  exit 127
+fi
+exec "$PY" "$ROOT/tools/cli.py" "$@"

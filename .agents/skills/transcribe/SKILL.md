@@ -1,68 +1,49 @@
 ---
 name: transcribe
-description: Master end-to-end music transcription workflow for any instrument from raw video/audio in ingest/ to a verified MuseScore 4 score, orchestrating setup-harness, musical-intake, audio-video-extraction, musescore-engraving, and extend-harness.
+description: Use when the user wants a recording (audio or video in ingest/ or a path they give) turned into sheet music, TAB, or a MuseScore score, for any instrument or ensemble. Drives the end-to-end loop with ./th status -> next_command -> ./th ship.
 ---
 
-# Transcribe Skill (End-to-End Orchestrator)
+# Transcribe (end-to-end loop)
 
-Use this skill whenever a user drops a media file into `ingest/` or asks to transcribe **any instrument or ensemble** into MuseScore Studio 4.
+The harness is a state machine. You don't need to remember the pipeline order: `./th status` tells you the stage and the exact next command, and `./th ship` decides when the score is done.
 
-This workflow composes five specialized skills under `.agents/skills/`:
-1. [`setup-harness`](../setup-harness/SKILL.md) - First-run environment & MuseScore MCP check
-2. [`musical-intake`](../musical-intake/SKILL.md) - Interactive musical Q&A + `manifest.json` / `intake.md`
-3. [`audio-video-extraction`](../audio-video-extraction/SKILL.md) - Conditional stems, annotated frames, pluggable extraction backends (`polyphonic`, `monophonic`, `percussion`) + compact Score IR
-4. [`musescore-engraving`](../musescore-engraving/SKILL.md) - Multi-layout MusicXML, non-destructive patches + monotonic `try-patch`, closed-loop audio/MIDI/XML verification, and live MCP refinement
-5. [`extend-harness`](../extend-harness/SKILL.md) - Research specialized SOTA tooling and expand the harness cleanly whenever the piece calls for it
+## Start
 
-## Stage 0 - Preflight Check
+1. `./th status`: lists media in `ingest/` and existing bundles. If the venv is missing, load [`setup-harness`](../setup-harness/SKILL.md).
+2. Probe the media (`ffprobe`, plus 4–6 frames if it is a video) and run the one-round interview from [`musical-intake`](../musical-intake/SKILL.md).
+3. `./th init <media> --instrument ... --mix-type ... --meter <m|unknown> --key <k|unknown> [...]`
+4. `./th doctor --json`: note installed specialists (BS-RoFormer, transkun, ADTOF, beat-this). Extraction picks them automatically when they fit.
 
-Check if `tools/.venv/bin/python` exists:
-- If missing, follow `.agents/skills/setup-harness/SKILL.md` (`./tools/setup.sh` + `tools/.venv/bin/python tools/doctor.py`).
-- Check `ingest/` for incoming media. If empty, use the first-contact prompt from `AGENTS.md`.
+## Loop
 
-## Stage 1 - Musical Intake Q&A (`musical-intake`)
+```bash
+./th status transcriptions/<slug> --json
+```
 
-1. Probe the media in `ingest/` with `ffprobe`.
-2. Run 1 short intake round with the user (title, composer, instrument(s) & solo vs. mix, meter/feel, key if pitched, layout, tuning/capo if plucked strings).
-3. Run `tools/init_transcription.py` with the confirmed flags to move media into `transcriptions/<slug>/source/` and generate `manifest.json` + `intake.md` (automatically selecting instrument profile, backend, and layout).
+Do what it returns, then ask again:
 
-## Stage 1.5 - Tooling & Research Check (`extend-harness`)
+| Field | What to do |
+| --- | --- |
+| `next_command` | Run it as printed from the repo root. |
+| `next_command_needs_input` | The command has a `<fill-in>`: decide it from evidence (score view, overlay, inspect clips) or ask the user. |
+| `alternatives` | Better-suited options; read them before running `next_command` blindly. |
+| `user_prompt` | Something only the user can answer (e.g. "is the untranscribed part a false start?"). Ask; don't guess. |
+| `skippable` / `skip_command` | Optional step (video position check). Skip only for a stated reason. |
+| `unconfirmed_facts` | Intake facts nobody confirmed. Evidence may override them; the preflight blocks on decisive conflicts. |
 
-Before blindly running defaults on an unfamiliar instrument or demanding recording (e.g., heavily ornamented Irish tin whistle, jazz drum kit, classical piano, dense multi-instrument mix):
-- Decide whether the built-in backends (`polyphonic`, `monophonic`, `percussion`) are the right fit OR whether researching and integrating a specialized open-source model/DSP tool will materially raise accuracy.
-- If you add a new backend, profile, or engraving capability, wire it cleanly into `tools/` + `tests/` per [`extend-harness`](../extend-harness/SKILL.md).
+Typical path: `audio` → `extract` → `review --pre-engrave` (preflight) → [position check] → `build` → `render` → `verify` → `review` → [polish passes: `inspect` + `patch try-patch`] → audition → `ship`.
 
-## Stage 2 - Audio, Video & Note Extraction (`audio-video-extraction`)
+Stage details live in the stage skills. Load them only when you're in that stage:
+- Extraction flags, stems, preflight blockers, video fretboard positions: [`audio-video-extraction`](../audio-video-extraction/SKILL.md)
+- Patching bars, the rubric, audition, live MuseScore editing: [`musescore-engraving`](../musescore-engraving/SKILL.md)
+- Built-in extraction is fundamentally weak for this instrument: [`extend-harness`](../extend-harness/SKILL.md)
 
-1. Run `tools/extract_audio.py transcriptions/<slug>` (reads `mix_type` from `manifest.json`; runs Demucs automatically only for `mix`).
-2. If video is present, run `tools/extract_frames.py transcriptions/<slug> --interval 3.0 --contact-sheet` and visually verify technique, hand position, or capo fret.
-3. Run `tools/extract_notes.py transcriptions/<slug>` (auto-selects backend, pitch range, tuning calibration, phrase-local DP grid, and Viterbi fretting when applicable).
-4. Inspect `extracted/score_view.txt` and `analysis.json` (key candidates, section suggestions, pickup/drift diagnostics). Update `manifest.json` + `intake.md` if verified truth differs from intake guesses.
+## Finish
 
-## Stage 3 - Build, Verify & Closed-Loop Refine (`musescore-engraving`)
+`./th ship transcriptions/<slug> --json` exits 0 with the deliverable paths only when every gate passes. Then:
 
-1. Build MusicXML via `tools/build_score.py transcriptions/<slug>`.
-2. Render `.mscz`, 150-DPI PNGs, PDF, MIDI, and WAV via `tools/render_verify.py transcriptions/<slug>`.
-3. Run the deterministic closed-loop verifier:
-   ```bash
-   tools/.venv/bin/python tools/verify_score.py transcriptions/<slug>
-   ```
-4. If bars are flagged (or `diff-sections` / residuals highlight missing/extra notes):
-   - Run `tools/inspect_measures.py transcriptions/<slug> --flagged` for A/B audio slices, beat frames, and pitch-exact residual proposals.
-   - Apply surgical edits via `tools/patch_score.py transcriptions/<slug> try-patch --patch '...'` so every patch is verified monotonically against the source audio.
-   - If built-in extraction fundamentally struggles with the instrument, pivot to [`extend-harness`](../extend-harness/SKILL.md) to research and add a stronger backend.
-5. **Bounded Weirdness & Quality Rubric Pass:** Run:
-   ```bash
-   tools/.venv/bin/python tools/review_score.py transcriptions/<slug>
-   ```
-   - Inspect `renders/score_review.json` (5 dimensions × 20 pts = 100 pts) and its `top_actions` (max 5 anomalies such as re-trigger stutters, string hops, fret whiplash, semitone crunches, octave blips, crowded chords, or section shifts).
-   - **Follow `stop_gate.should_stop` strictly to prevent recursive spirals:**
-     - Stop immediately if score `>= 85` with `0 high` findings, or `2/2` polish passes are used, or the last pass gained `< +3.0` pts.
-     - Otherwise fix up to 3–5 top `high`/`medium` items via `patch_score.py try-patch` (skipping any edit rolled back for hurting audio fidelity) and re-run `review_score.py`.
-6. **Fresh-context Critic Review:** Run an independent verification pass inspecting `renders/verification_report.json`, `renders/score_review.json`, every `renders/<slug>-*.png` page, and any `inspect/` frames before delivering.
+1. Show the PNG pages (`deliverables.png_pages`) and link the `.mscz`, `.pdf` and bundle folder.
+2. Summarize: backend, key, meter, tempo, structure, verification metrics, rubric score, patches applied, who auditioned and what they noted, any skipped steps or still-unconfirmed facts.
+3. Offer live bar-by-bar refinement in MuseScore (see `musescore-engraving`).
 
-## Stage 4 - Present & Refine Live via MuseScore MCP
-
-1. Embed rendered PNG pages directly and link `.mscz`, `.pdf`, `verification_report.json`, `score_review.json`, and the bundle folder.
-2. Summarize verified musical facts (instrument/backend used, key, tempo, structure, verification metrics, rubric score, patches applied, and any harness extensions added).
-3. Offer live bar-by-bar refinement via `lenborje/musescore-mcp`. Once live GUI edits begin, treat `.mscz` as source of truth and use `render_verify.py --input score/<slug>.mscz --export-xml` to verify and sync XML.
+If `./th ship` is blocked on something only the user can resolve, stop and say so plainly. Don't loop.

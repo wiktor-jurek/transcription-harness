@@ -40,27 +40,89 @@ def find_source(bundle: Path, manifest: dict) -> Path:
 def discover_stems(stems_dir: Path, model: str, stem_base: str) -> dict[str, str]:
     """Find generated Demucs WAV stems and return mapping {stem_name: relative_path}."""
     cand_dir = stems_dir / model / stem_base
-    if not cand_dir.exists():
-        # Fallback: locate any directory containing .wav stems under stems_dir
-        wavs = list(stems_dir.rglob("*.wav"))
-        if not wavs:
-            return {}
-        cand_dir = wavs[0].parent
     found: dict[str, str] = {}
     for wav in sorted(cand_dir.glob("*.wav")):
         found[wav.stem] = str(wav)
     return found
 
 
+DEFAULT_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+
+
+def _run_roformer_stems(
+    stereo_wav: Path,
+    stems_dir: Path,
+    model_name: str,
+    as_json: bool,
+) -> dict[str, str]:
+    """Separate vocals/instrumental via audio-separator (BS-RoFormer / Mel-Band-RoFormer)."""
+    import shutil
+
+    sep_bin = shutil.which("audio-separator") or str(Path(sys.executable).parent / "audio-separator")
+    if not Path(sep_bin).exists() and not shutil.which("audio-separator"):
+        raise RuntimeError(
+            "audio-separator is not installed. Install with: cd tools && uv sync --python 3.11 --extra roformer"
+        )
+    out_dir = stems_dir / "roformer" / stereo_wav.stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt = DEFAULT_ROFORMER_MODEL if model_name in ("htdemucs", "bs-roformer", "roformer") else model_name
+    if not as_json:
+        print(f"Running audio-separator ({ckpt}) -> {out_dir} ...")
+    try:
+        res = subprocess.run(
+            [sep_bin, str(stereo_wav), "--model_filename", ckpt, "--output_dir", str(out_dir), "--output_format", "WAV"],
+            check=False,
+            capture_output=as_json,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("audio-separator timed out after 600s.") from exc
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()[-800:]
+        raise RuntimeError(f"audio-separator failed (rc={res.returncode}): {err}")
+
+    found: dict[str, str] = {}
+    for wav in sorted(out_dir.glob("*.wav")):
+        low = wav.stem.lower()
+        if "vocal" in low and "no_vocal" not in low and "instrumental" not in low:
+            target = out_dir / "vocals.wav"
+            if wav != target:
+                wav.replace(target)
+            found["vocals"] = str(target)
+        elif "instrumental" in low or "no_vocal" in low or "other" in low:
+            target = out_dir / "no_vocals.wav"
+            if wav != target:
+                wav.replace(target)
+            found["no_vocals"] = str(target)
+            found["other"] = str(target)
+    if not found:
+        raise RuntimeError("audio-separator completed but produced no recognized WAV stems.")
+    return found
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Extract WAV audio (+ optional Demucs stems)")
+    parser = argparse.ArgumentParser(description="Extract WAV audio (+ optional BS-RoFormer or Demucs stems)")
     parser.add_argument("bundle", help="Path to transcriptions/<slug>")
-    parser.add_argument("--stems", action="store_true", help="Force Demucs stem separation")
-    parser.add_argument("--no-stems", action="store_true", help="Skip Demucs even if manifest mix_type=mix")
-    parser.add_argument("--model", default="htdemucs", help="Demucs model name (default: htdemucs)")
+    parser.add_argument("--stems", action="store_true", help="Force stem separation")
+    parser.add_argument("--no-stems", action="store_true", help="Skip stem separation even if manifest mix_type=mix")
+    parser.add_argument(
+        "--separator",
+        choices=["auto", "roformer", "demucs"],
+        default="auto",
+        help="Stem separation backend: auto (BS-RoFormer if --model is a .ckpt/.onnx/bs-roformer, else Demucs), roformer, or demucs",
+    )
+    parser.add_argument("--model", default="htdemucs", help="Separation model (e.g. htdemucs, htdemucs_6s, or BS-RoFormer .ckpt)")
+    parser.add_argument("--start", type=float, default=None, help="Optional trim start time in seconds (e.g. to isolate one clean take)")
+    parser.add_argument("--end", type=float, default=None, help="Optional trim end time in seconds")
     parser.add_argument("--force", action="store_true", help="Re-run even if stage inputs are unchanged")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args()
+    if (args.start is not None and args.start < 0) or (
+        args.end is not None and args.end <= (args.start or 0.0)
+    ):
+        emit_error("A trim must satisfy 0 <= start < end.", as_json=args.json)
+        return 1
 
     bundle = Path(args.bundle).resolve()
     manifest = load_manifest(bundle)
@@ -78,7 +140,31 @@ def main() -> int:
     mono_wav = audio_dir / "full_44k_mono.wav"
     stems_dir = audio_dir / "stems"
 
-    stage_params = {"stems": use_stems, "model": args.model}
+    import shutil
+
+    has_roformer = bool(
+        shutil.which("audio-separator") or (Path(sys.executable).parent / "audio-separator").exists()
+    )
+    inst_name = str(manifest.get("musical", {}).get("instrument") or "").lower()
+    needs_multistem_demucs = inst_name in ("drum-kit", "drums", "bass-guitar", "bass") or args.model == "htdemucs_6s"
+    use_roformer = (
+        args.separator == "roformer"
+        or (
+            args.separator == "auto"
+            and (
+                args.model.endswith((".ckpt", ".onnx"))
+                or "roformer" in args.model.lower()
+                or (has_roformer and args.model == "htdemucs" and not needs_multistem_demucs)
+            )
+        )
+    )
+    stage_params = {
+        "stems": use_stems,
+        "separator": "roformer" if use_roformer else "demucs",
+        "model": args.model,
+        "start": args.start,
+        "end": args.end,
+    }
     stage_hash = compute_stage_hash([src], stage_params)
     prev = manifest.get("stages", {}).get("extract_audio", {})
     if (
@@ -86,7 +172,10 @@ def main() -> int:
         and prev.get("input_hash") == stage_hash
         and stereo_wav.exists()
         and mono_wav.exists()
-        and (not use_stems or bool(manifest.get("artifacts", {}).get("stems")))
+        and (not use_stems or (
+            bool(manifest.get("artifacts", {}).get("stems"))
+            and all((bundle / path).is_file() for path in manifest["artifacts"]["stems"].values())
+        ))
     ):
         payload = {
             "status": "ok",
@@ -102,10 +191,19 @@ def main() -> int:
         return 0
 
     try:
+        trim_flags: list[str] = []
+        if args.start is not None and args.start > 0:
+            trim_flags.extend(["-ss", f"{args.start:.3f}"])
+        if args.end is not None and args.end > 0:
+            if args.start is not None and args.end > args.start:
+                trim_flags.extend(["-t", f"{args.end - args.start:.3f}"])
+            elif args.start is None:
+                trim_flags.extend(["-to", f"{args.end:.3f}"])
         subprocess.run(
             [
                 "ffmpeg",
                 "-y",
+                *trim_flags,
                 "-i",
                 str(src),
                 "-vn",
@@ -120,6 +218,7 @@ def main() -> int:
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=120,
         )
         subprocess.run(
             [
@@ -138,7 +237,15 @@ def main() -> int:
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=120,
         )
+    except subprocess.TimeoutExpired:
+        emit_error(
+            "ffmpeg audio extraction timed out after 120s.",
+            hint="Check if the input file is corrupted or unusually long.",
+            as_json=args.json,
+        )
+        return 1
     except subprocess.CalledProcessError as exc:
         emit_error(
             f"ffmpeg audio extraction failed (rc={exc.returncode})",
@@ -150,29 +257,58 @@ def main() -> int:
     stems_map: dict[str, str] = {}
     if use_stems:
         stems_dir.mkdir(parents=True, exist_ok=True)
-        if not args.json:
-            print(f"Running Demucs ({args.model}) -> {stems_dir} ...")
-        res = subprocess.run(
-            [sys.executable, "-m", "demucs", "-n", args.model, "-o", str(stems_dir), str(stereo_wav)],
-            check=False,
-            capture_output=args.json,
-            text=True,
-        )
-        if res.returncode != 0:
-            emit_error(
-                "Demucs failed or is not installed in tools/.venv.",
-                hint="Install optional stems group with: cd tools && uv sync --python 3.11 --extra stems",
-                as_json=args.json,
-            )
-            return res.returncode
+        if use_roformer:
+            try:
+                abs_stems = _run_roformer_stems(stereo_wav, stems_dir, args.model, args.json)
+            except RuntimeError as exc:
+                emit_error(str(exc), as_json=args.json)
+                return 1
+            stems_map = {k: str(Path(v).relative_to(bundle)) for k, v in abs_stems.items()}
+        else:
+            if not args.json:
+                print(f"Running Demucs ({args.model}) -> {stems_dir} ...")
+            try:
+                res = subprocess.run(
+                    [sys.executable, "-m", "demucs", "-n", args.model, "-o", str(stems_dir), str(stereo_wav)],
+                    check=False,
+                    capture_output=args.json,
+                    text=True,
+                    timeout=600,
+                )
+            except subprocess.TimeoutExpired:
+                emit_error(
+                    "Demucs stem separation timed out after 600s.",
+                    hint="Trim the clip with --start/--end or switch to --separator roformer.",
+                    as_json=args.json,
+                )
+                return 1
+            if res.returncode != 0:
+                emit_error(
+                    "Demucs failed or is not installed in tools/.venv.",
+                    hint="Install optional stems group with: cd tools && uv sync --python 3.11 --extra stems",
+                    as_json=args.json,
+                )
+                return res.returncode
 
-        abs_stems = discover_stems(stems_dir, args.model, stereo_wav.stem)
-        stems_map = {k: str(Path(v).relative_to(bundle)) for k, v in abs_stems.items()}
+            abs_stems = discover_stems(stems_dir, args.model, stereo_wav.stem)
+            if not abs_stems:
+                emit_error("Demucs did not produce any stems for this run.", as_json=args.json)
+                return 1
+            stems_map = {k: str(Path(v).relative_to(bundle)) for k, v in abs_stems.items()}
 
     manifest["artifacts"]["audio_stereo"] = str(stereo_wav.relative_to(bundle))
     manifest["artifacts"]["audio_mono"] = str(mono_wav.relative_to(bundle))
     if stems_map:
         manifest["artifacts"]["stems"] = stems_map
+    else:
+        manifest["artifacts"].pop("stems", None)
+    if (float(prev.get("params", {}).get("start") or 0.0), prev.get("params", {}).get("end")) != (
+        float(args.start or 0.0), args.end
+    ):
+        positions = manifest.get("video_positions") or {}
+        positions.pop("observations", None)
+        positions.pop("checkpoints_file", None)
+        (bundle / "inspect" / "positions" / "position_checks.json").unlink(missing_ok=True)
     record_stage(manifest, "extract_audio", stage_hash, stage_params)
     save_manifest(bundle, manifest)
 

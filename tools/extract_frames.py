@@ -14,7 +14,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from manifest import emit_error, emit_json, load_manifest, save_manifest
+from manifest import emit_error, emit_json, load_manifest, save_manifest, source_time_offset
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
 
@@ -66,6 +66,7 @@ def extract_single_frame(video: Path, ts: float, out_path: Path) -> None:
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        timeout=30,
     )
 
 
@@ -108,7 +109,7 @@ def main() -> int:
             m = by_num.get(m_num)
             if not m:
                 continue
-            ts = float(m["start_sec"])
+            ts = float(m["start_sec"]) + source_time_offset(manifest)
             out = frames_dir / f"m{m_num:02d}_t{ts:06.2f}s.jpg"
             extract_single_frame(video, ts, out)
             saved_items.append((out, f"M{m_num:02d} @ {ts:.2f}s"))
@@ -127,6 +128,7 @@ def main() -> int:
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=120,
         )
         frames = sorted(frames_dir.glob("frame_*.jpg"))
         for idx, fp in enumerate(frames):
@@ -161,6 +163,7 @@ def main() -> int:
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=120,
             )
 
         manifest["artifacts"]["frames_contact_sheet"] = str(sheet_path.relative_to(bundle))

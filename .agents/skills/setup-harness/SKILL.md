@@ -1,56 +1,42 @@
 ---
 name: setup-harness
-description: Bootstrap a fresh clone of the MuseScore transcription harness - verify prerequisites, create tools/.venv, clone/install lenborje/musescore-mcp and its MuseScore 4 QML plugin, and run tools/doctor.py.
+description: Use when the repo is freshly cloned, tools/.venv or ./th is missing, ./th doctor reports problems, or the user wants live MuseScore editing set up (QML plugin, musescore-mcp, MCP client registration).
 ---
 
-# Setup Harness Skill
+# Setup Harness
 
-Use this skill whenever a user has just cloned the repository, reports missing tools, or asks to set up the MuseScore MCP and transcription environment.
+## Prerequisites
 
-## Prerequisites to Check First
+`./th doctor` (or `python3 tools/doctor.py` before the venv exists) checks everything:
+- **MuseScore Studio 4** (4.4.2+, tested on 4.7.5). macOS default: `/Applications/MuseScore 4.app/Contents/MacOS/mscore`; otherwise set `MUSESCORE_BIN`.
+- **`ffmpeg` / `ffprobe`**, **`uv`**, **`git`**.
 
-Run `python3 tools/doctor.py` (or `./tools/setup.sh`) to inspect the local machine before installing anything:
-- **MuseScore Studio 4** (4.4.2+, tested on 4.7.5) - macOS default: `/Applications/MuseScore 4.app/Contents/MacOS/mscore`
-- **`ffmpeg` & `ffprobe`** - audio extraction and video frame sampling
-- **`uv`** - manages isolated Python 3.11 (`tools/.venv`) and Python 3.12 (`musescore-mcp`) environments without polluting system Python
-- **`git`** - for cloning `lenborje/musescore-mcp`
+## Install
 
-## Step-by-Step Setup
+```bash
+./tools/setup.sh          # core env (+ dev tools, MCP server SDK), pinned musescore-mcp, QML plugin
+./tools/setup.sh --full   # also beat-this, fingering model, BS-RoFormer, transkun, MediaPipe video
+./th doctor
+```
 
-1. **Run the bootstrap script** (safe & idempotent):
-   ```bash
-   ./tools/setup.sh
-   ```
-   This script automatically:
-   - Clones `https://github.com/lenborje/musescore-mcp.git` into `mcp/musescore-mcp/` if absent.
-   - Installs the `musescore-mcp` CLI via `uv tool install --python 3.12`.
-   - Copies `musescore-mcp-plugin.qml` into MuseScore 4's Plugins folder (`~/Documents/MuseScore4/Plugins` on macOS).
-   - Creates `tools/.venv` via `cd tools && uv sync --python 3.11` (includes `basic-pitch[onnx]`, `librosa`, `pretty-midi`, `music21`, `websockets`, and `setuptools<81` required by `resampy`).
-   - Generates/verifies `mcp/mcp-config.json` with the local path to `musescore-mcp`.
+`setup.sh` is idempotent. It checks out `lenborje/musescore-mcp` at a **pinned commit** (override with `MUSESCORE_MCP_REF` only after reviewing the upstream diff), installs its CLI and QML plugin, writes `mcp/mcp-config.json`, and syncs `tools/.venv` (Python 3.11). A core re-run keeps previously installed extras (`uv sync --inexact`).
 
-2. **Optional Demucs stems (only needed for multi-instrument mixes):**
-   ```bash
-   cd tools && uv sync --python 3.11 --extra stems
-   ```
+Need just one extra? Run `cd tools && uv sync --inexact --extra <stems|roformer|beats|fingering|piano|video|serve>`.
 
-3. **Run health check:**
-   ```bash
-   tools/.venv/bin/python tools/doctor.py
-   ```
+## Register MCP servers in the user's agent
 
-4. **One-time human GUI step in MuseScore Studio 4** (always tell the user clearly):
-   - If MuseScore 4 was already open during plugin installation, **fully quit and reopen MuseScore 4** (QML plugins are cached per process).
-   - Open **Plugins -> Manage plugins** and enable **MuseScore API Server**.
-   - Open any score, then click **Plugins -> MuseScore API Server** to start the local WebSocket listener on `ws://localhost:8765`.
+There are two separate servers:
 
-5. **Verify live MCP WebSocket connection (optional until ready to live-edit):**
-   ```bash
-   tools/.venv/bin/python tools/mscore_mcp_bridge.py ping
-   ```
-   A successful response returns `{"status": "success", "result": "pong", ...}`.
+| Server | What it does | Register |
+| --- | --- | --- |
+| `transcription-harness` (`./th serve`) | The whole pipeline as typed tools | `claude mcp add transcription-harness -- /abs/repo/th serve` |
+| `musescore` (`musescore-mcp`) | Edits the score open in the MuseScore GUI | `claude mcp add musescore -- musescore-mcp` |
 
-6. **Registering the MCP server in the user's AI client:**
-   Point the user to `mcp/mcp-config.json` or the one-liner for their client:
-   - Claude Code: `claude mcp add musescore -- musescore-mcp`
-   - Codex CLI: `codex mcp add musescore -- musescore-mcp`
-   - Even before restarting the AI client, agents can drive MuseScore live immediately via `tools/mscore_mcp_bridge.py`.
+For Codex use `codex mcp add ...` with the same arguments. Other clients take the JSON in `mcp/mcp-config.example.json`.
+
+## One-time GUI step for live editing (tell the user)
+
+1. If MuseScore was open during plugin install, quit and reopen it (QML plugins are cached per process).
+2. **Plugins → Manage plugins** → enable **MuseScore API Server**.
+3. Open a score, click **Plugins → MuseScore API Server** (listens on `ws://localhost:8765`).
+4. Check: `./th mcp ping` → `{"status": "success", "result": "pong"}`.
