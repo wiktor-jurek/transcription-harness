@@ -24,7 +24,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from extract_frames import _annotate_and_tile, extract_single_frame, find_video
-from manifest import emit_error, emit_json, load_manifest
+from manifest import emit_error, emit_json, load_manifest, source_time_offset
 from score_ir import apply_patches, load_patches, render_compact_view
 
 
@@ -140,7 +140,7 @@ def main() -> int:
         if video_path:
             frame_items: list[tuple[Path, str]] = []
             for beat_i, frac in enumerate((0.05, 0.38, 0.72), start=1):
-                ts = max(0.0, t0_orig + frac * (t1_orig - t0_orig))
+                ts = max(0.0, t0_orig + frac * (t1_orig - t0_orig)) + source_time_offset(manifest)
                 fp = inspect_dir / f"m{m_num:02d}_b{beat_i}_t{ts:05.2f}s.jpg"
                 extract_single_frame(video_path, ts, fp)
                 frame_paths.append(str(fp))

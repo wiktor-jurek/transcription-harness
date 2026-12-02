@@ -27,9 +27,24 @@ VALID_LAYOUTS = {
     "drum-kit",
 }
 
-VALID_BACKENDS = {"auto", "polyphonic", "monophonic", "percussion"}
+VALID_BACKENDS = {
+    "auto",
+    "polyphonic",
+    "polyphonic_ensemble",
+    "monophonic",
+    "monophonic_ensemble",
+    "swiftf0",
+    "pyin",
+    "percussion",
+    "midi",
+    "transkun",
+    "adtof",
+    "muscriptor",
+    "rmvpe",
+}
 VALID_MIX_TYPES = {"solo", "mix"}
 VALID_FEELS = {"steady", "rubato"}
+VALID_STYLES = {"auto", "fingerstyle", "strum"}
 
 
 def utc_now_iso() -> str:
@@ -95,6 +110,7 @@ def default_manifest(
             "stem": None,
             "meter": "4/4",
             "feel": "steady",
+            "style": "auto",
             "key_written": "C",
             "key_sounding": "C",
             "tuning": "EADGBE",
@@ -284,6 +300,12 @@ def record_stage(
         "params": params,
         "status": status,
     }
+
+
+def source_time_offset(manifest: dict[str, Any]) -> float:
+    """Seconds to add to extracted-audio times when accessing the source media."""
+    params = manifest.get("stages", {}).get("extract_audio", {}).get("params", {})
+    return float(params.get("start") or 0.0)
 
 
 def render_intake_md(manifest: dict[str, Any], probe_text: str = "") -> str:

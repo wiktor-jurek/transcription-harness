@@ -68,9 +68,10 @@ def main() -> int:
         record("FAIL", "MuseScore 4 CLI", "Not found (install MuseScore 4 or set MUSESCORE_BIN)")
 
     venv_py = ROOT / "tools" / ".venv" / "bin" / "python"
+    capabilities: dict[str, bool] = {}
     if venv_py.exists():
         check = subprocess.run(
-            [str(venv_py), "-c", "import basic_pitch, librosa, pretty_midi, music21, websockets, PIL; print('ok')"],
+            [str(venv_py), "-c", "import basic_pitch, librosa, pretty_midi, websockets, PIL; print('ok')"],
             capture_output=True,
             text=True,
         )
@@ -79,6 +80,32 @@ def main() -> int:
         else:
             last_err = check.stderr.strip().splitlines()[-1] if check.stderr.strip() else "unknown error"
             record("FAIL", "tools/.venv", f"Import error: {last_err}")
+
+        probe_code = (
+            "import importlib.util, json; "
+            "mods = {'swift_f0': 'swift_f0', 'beat_this': 'beat_this', 'transformers': 'transformers', "
+            "'demucs': 'demucs', 'audio_separator': 'audio_separator', 'mediapipe': 'mediapipe', 'opencv': 'cv2'}; "
+            "print(json.dumps({k: importlib.util.find_spec(v) is not None for k, v in mods.items()}))"
+        )
+        probe = subprocess.run([str(venv_py), "-c", probe_code], capture_output=True, text=True)
+        if probe.returncode == 0 and probe.stdout.strip():
+            import json as _json
+
+            capabilities.update(_json.loads(probe.stdout.strip()))
+        for cli_name, bin_name in (
+            ("transkun", "transkun"),
+            ("adtof", "adtof-transcribe"),
+            ("muscriptor", "muscriptor"),
+            ("rmvpe", "rmvpe-infer"),
+        ):
+            capabilities[cli_name] = bool(check_cmd(bin_name) or (venv_py.parent / bin_name).exists())
+        installed_caps = [k for k, v in capabilities.items() if v]
+        missing_caps = [k for k, v in capabilities.items() if not v]
+        record(
+            "OK",
+            "Optional backends",
+            f"installed=[{', '.join(installed_caps) or 'none'}]; optional=[{', '.join(missing_caps) or 'none'}]",
+        )
     else:
         record("FAIL", "tools/.venv", "Missing — run ./tools/setup.sh")
 
@@ -114,7 +141,15 @@ def main() -> int:
         record("OK", "ingest/ inbox", "Clean (drop video/audio files here to start a new transcription)")
 
     if args.json:
-        emit_json({"status": "fail" if failures else "ok", "failures": failures, "root": str(ROOT), "checks": checks})
+        emit_json(
+            {
+                "status": "fail" if failures else "ok",
+                "failures": failures,
+                "root": str(ROOT),
+                "capabilities": capabilities,
+                "checks": checks,
+            }
+        )
     else:
         print(f"MuseScore Transcription Harness Doctor ({ROOT})\n")
         icons = {"OK": "[OK]  ", "WARN": "[WARN]", "FAIL": "[FAIL]"}

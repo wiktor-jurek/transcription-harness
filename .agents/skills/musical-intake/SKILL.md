@@ -11,7 +11,8 @@ Never jump straight into audio extraction or guess musical constraints blindly. 
 
 1. Inspect `ingest/` to see what media file(s) exist.
 2. Run `ffprobe` on the candidate file(s) so you already know duration, sample rate, channels, and video resolution.
-3. **Never ask questions you can answer by inspecting the file.** State what you found in 2–3 bullets, then ask only for the musical facts that matter.
+3. **If the file has a video stream**, grab 4–6 quick preview frames with `ffmpeg` (e.g., at 10%, 30%, 50%, 70% of duration) so you can already see the instrument, capo fret, playing style (fingerstyle vs. pick/strum), and whether the fretboard is visible before asking.
+4. **Never ask questions you can answer by inspecting the file.** State what you found in 2–3 bullets, then ask only for the musical facts that matter.
 
 ## Questions to Ask (1 Short Round)
 
@@ -43,9 +44,9 @@ tools/.venv/bin/python tools/init_transcription.py "groove.wav" \
 
 # Example 3: Fingerstyle guitar
 tools/.venv/bin/python tools/init_transcription.py "clip.mp4" \
-  --slug "whalley-range" --title "Farewell to Whalley Range" \
+  --slug "slip-jig" --title "Some Slip Jig" \
   --instrument "acoustic-guitar" --mix-type solo --meter "9/8" \
-  --key "F#m" --tuning "DADGAD" --capo 2 --layout "guitar-linked-tab"
+  --key "Em" --tuning "DADGAD" --capo 0 --layout "guitar-linked-tab"
 ```
 
 Always cross-check user assumptions against audio & video evidence in Stage 2, and update `manifest.json` + `intake.md` with verified truth.

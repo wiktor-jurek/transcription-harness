@@ -15,7 +15,10 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from music_theory import (
+    OPEN_GUITAR_SHAPES,
     beat_group_slots,
+    diatonic_pitch_classes,
+    infer_measure_chords,
     midi_to_name,
     name_to_midi,
     parse_meter,
@@ -84,7 +87,7 @@ def _make_note_dict(
         "written_midi": w_midi,
         "written_name": midi_to_name(w_midi),
         "sounding_name": midi_to_name(s_midi),
-        "dur_eighths": max(1, round(dur_slots / (subdivision // 8))),
+        "dur_eighths": max(1, round(dur_slots / (subdivision / 8))),
         "dur_slots": dur_slots,
         "amplitude": float(spec.get("amplitude", 0.85)),
         "cqt_confidence": float(spec.get("cqt_confidence", 1.0)),
@@ -307,7 +310,7 @@ def apply_patches(
             for n in sl["notes"]:
                 if target_midi is None or n["written_midi"] == target_midi:
                     n["dur_slots"] = dur_slots
-                    n["dur_eighths"] = max(1, round(dur_slots / (subdivision // 8)))
+                    n["dur_eighths"] = max(1, round(dur_slots / (subdivision / 8)))
                     n["patched"] = True
                     matched += 1
             entry["applied"] = matched > 0
@@ -436,32 +439,52 @@ def diff_sections(
         return []
 
     # Determine section starts from manifest or analysis.section_suggestions
-    sec_list: list[tuple[int, str]] = []
-    if sections:
-        sec_list = sorted((int(k), str(v)) for k, v in sections.items())
-    else:
-        for s in quant_data.get("analysis", {}).get("section_suggestions", []):
-            sec_list.append((int(s["measure"]), str(s["label"])))
-
-    # Group sections sharing a base letter (e.g. "A" and "A'", "A1" and "A2")
-    groups: dict[str, list[tuple[int, str]]] = {}
-    for start_m, lbl in sec_list:
-        base = lbl.rstrip("'0123456789").strip() or lbl
-        groups.setdefault(base, []).append((start_m, lbl))
+    def _collect_pairs(s_list: list[tuple[int, str]]) -> list[tuple[str, int, str, int, int]]:
+        grps: dict[str, list[tuple[int, str]]] = {}
+        for start_m, lbl in s_list:
+            base = lbl.rstrip("'0123456789").strip() or lbl
+            grps.setdefault(base, []).append((start_m, lbl))
+        out: list[tuple[str, int, str, int, int]] = []
+        for _base, occs in grps.items():
+            if len(occs) >= 2:
+                s1, l1 = occs[0]
+                next_starts = [m for m, _ in s_list if m > s1]
+                span = (next_starts[0] - s1) if next_starts else 8
+                for s2, l2 in occs[1:]:
+                    out.append((l1, s1, l2, s2, min(span, len(measures) - s2 + 1)))
+        return out
 
     pairs_to_compare: list[tuple[str, int, str, int, int]] = []
-    for base, occs in groups.items():
-        if len(occs) >= 2:
-            s1, l1 = occs[0]
-            # Span length = distance to next section start (default 8)
-            next_starts = [m for m, _ in sec_list if m > s1]
-            span = (next_starts[0] - s1) if next_starts else 8
-            for s2, l2 in occs[1:]:
-                pairs_to_compare.append((l1, s1, l2, s2, min(span, len(measures) - s2 + 1)))
+    if sections:
+        sec_list = sorted((int(k), str(v)) for k, v in sections.items())
+        pairs_to_compare = _collect_pairs(sec_list)
 
-    # Also compare 4-bar half-phrases inside the first 8-bar section if span == 8
+    # If user-named sections (e.g. Intro/Verse/Chorus) have no repeated base letters,
+    # check analysis.section_suggestions (e.g. A@M1 vs A'@M9) before falling back to M1-4 vs M5-8.
+    if not pairs_to_compare:
+        sugg_list = [
+            (int(s["measure"]), str(s["label"]))
+            for s in quant_data.get("analysis", {}).get("section_suggestions", [])
+        ]
+        if sugg_list:
+            pairs_to_compare = _collect_pairs(sorted(sugg_list))
+
+    # Final fallback: compare 4-bar half-phrases inside the first 8-bar section
+    # (skipping a rest-padded pickup bar so phrase halves are compared bar-for-bar)
     if not pairs_to_compare and len(measures) >= 8:
-        pairs_to_compare.append(("M1-4", 1, "M5-8", 5, 4))
+        def _pcs(num: int) -> set[str]:
+            m = by_num.get(num)
+            return {n["written_name"] for sl in m["slots"] for n in sl["notes"]} if m else set()
+
+        def _phrase_match(start: int) -> float:
+            tot = 0.0
+            for k in range(4):
+                a, b = _pcs(start + k), _pcs(start + 4 + k)
+                tot += len(a & b) / max(1, len(a | b))
+            return tot
+
+        s1 = 2 if (len(measures) >= 9 and _phrase_match(2) > _phrase_match(1) + 0.4) else 1
+        pairs_to_compare.append((f"M{s1}-{s1 + 3}", s1, f"M{s1 + 4}-{s1 + 7}", s1 + 4, 4))
 
     diffs: list[dict[str, Any]] = []
     for l1, s1, l2, s2, span in pairs_to_compare:
@@ -499,3 +522,287 @@ def diff_sections(
                 )
         diffs.append({"section_a": f"{l1}@M{s1}", "section_b": f"{l2}@M{s2}", "length": span, "bar_diffs": bar_comparisons})
     return diffs
+
+
+def _assign_strum_slot_frets(
+    notes: list[dict[str, Any]],
+    open_midis: list[int],
+    chord_text: str | None,
+    tuning_label: str,
+    max_fret: int = 12,
+    max_poly: int = 5,
+) -> list[dict[str, Any]]:
+    """Assign idiomatic low-position/open guitar chord frets with zero duplicate strings and <= max_poly notes."""
+    if not notes:
+        return []
+
+    n_strings = len(open_midis)
+    # Deduplicate by written_midi keeping strongest amplitude
+    by_midi: dict[int, dict[str, Any]] = {}
+    for n in notes:
+        m = int(n["written_midi"])
+        if m not in by_midi or float(n.get("amplitude", 0.5)) > float(by_midi[m].get("amplitude", 0.5)):
+            by_midi[m] = n
+    uniq = sorted(by_midi.values(), key=lambda x: int(x["written_midi"]))
+
+    # Resolve micro-coalesced same-string hammer-on/pull-off clashes (notes 1-2 semitones apart in a strum slot):
+    # keep the stronger note (preferring canonical chord-shape tones) so we never push a passing tone to fret 7-9!
+    shape = OPEN_GUITAR_SHAPES.get(chord_text or "", {}) if tuning_label == "EADGBE" else {}
+    shape_midi_to_coord: dict[int, tuple[int, int]] = {}
+    for st_num, fr in shape.items():
+        idx = n_strings - st_num  # string 6 -> index 0, string 1 -> index 5
+        if 0 <= idx < n_strings:
+            shape_midi_to_coord[open_midis[idx] + fr] = (st_num, fr)
+
+    declashed: list[dict[str, Any]] = []
+    for n in uniq:
+        wm = int(n["written_midi"])
+        if declashed and (wm - int(declashed[-1]["written_midi"])) <= 2:
+            prev = declashed[-1]
+            prev_score = float(prev.get("amplitude", 0.5)) + (0.35 if int(prev["written_midi"]) in shape_midi_to_coord else 0.0)
+            cur_score = float(n.get("amplitude", 0.5)) + (0.35 if wm in shape_midi_to_coord else 0.0)
+            if cur_score > prev_score:
+                declashed[-1] = n
+        else:
+            declashed.append(n)
+    uniq = declashed
+
+    # Cap to max_poly keeping lowest bass + highest top voice + strongest inner notes
+    if len(uniq) > max_poly:
+        low = uniq[0]
+        high = uniq[-1]
+        mid = sorted(uniq[1:-1], key=lambda x: float(x.get("amplitude", 0.5)), reverse=True)[: max_poly - 2]
+        uniq = sorted([low, *mid, high], key=lambda x: int(x["written_midi"]))
+
+    strum_max_fret = min(max_fret, 5) if tuning_label == "EADGBE" else max_fret
+    used_strings: set[int] = set()
+    assigned: list[dict[str, Any]] = []
+    # Assign lowest-to-highest so bass notes always get their natural low string
+    for n in uniq:
+        wm = int(n["written_midi"])
+        chosen: tuple[int, int] | None = None
+
+        # 1. Exact open-chord shape match on an unused string
+        if wm in shape_midi_to_coord:
+            st_c, fr_c = shape_midi_to_coord[wm]
+            if st_c not in used_strings:
+                chosen = (st_c, fr_c)
+
+        # 2. Otherwise pick the lowest playable fret (0..strum_max_fret) on an unused string
+        if chosen is None:
+            cands: list[tuple[float, int, int]] = []
+            for idx, open_m in enumerate(open_midis):
+                fr = wm - open_m
+                st_num = n_strings - idx
+                if st_num in used_strings or fr < 0 or fr > strum_max_fret:
+                    continue
+                # Strongly prefer open strings and frets 0..4 for strummy rhythm guitar
+                cost = float(fr) * (0.8 if fr <= 4 else 1.8) + (0.0 if fr == 0 else 0.3)
+                cands.append((cost, st_num, fr))
+            # Allow higher fret ONLY if it's a genuinely high treble note above string 1 fret 5
+            if not cands and wm > (open_midis[-1] + strum_max_fret):
+                for idx, open_m in enumerate(open_midis):
+                    fr = wm - open_m
+                    st_num = n_strings - idx
+                    if st_num in used_strings or fr < 0 or fr > max_fret:
+                        continue
+                    cands.append((float(fr), st_num, fr))
+            if cands:
+                cands.sort(key=lambda t: (t[0], -t[1]))
+                chosen = (cands[0][1], cands[0][2])
+
+        if chosen is not None:
+            used_strings.add(chosen[0])
+            nc = copy.deepcopy(n)
+            nc["string"] = chosen[0]
+            nc["fret"] = chosen[1]
+            assigned.append(nc)
+
+    # Enforce playable <= 4 fret span on fretted notes (drop weakest outlier if needed)
+    while True:
+        fretted = [(i, int(x["fret"])) for i, x in enumerate(assigned) if int(x.get("fret", 0)) > 0]
+        if len(fretted) < 2:
+            break
+        f_vals = [f for _, f in fretted]
+        if max(f_vals) - min(f_vals) <= 4:
+            break
+        # Drop the highest-fret note if it's an outlier above fret 5, else weakest fretted note
+        drop_idx = max(fretted, key=lambda t: (t[1] > 5, -float(assigned[t[0]].get("amplitude", 0.5))))[0]
+        assigned.pop(drop_idx)
+
+    return sorted(assigned, key=lambda x: int(x["written_midi"]))
+
+
+def simplify_strum_measures(
+    quant_data: dict[str, Any],
+    key_name: str = "C",
+) -> dict[str, Any]:
+    """Transform raw polyphonic guitar measures into a clean, playable strummy rhythm-guitar arrangement.
+
+    - Coalesces 16th-note pick-sweep strum-shatter onto a clean 1/8 rhythmic grid (preserving 8th bass walks)
+    - Suppresses phantom single-note sustain re-triggers and weak out-of-key bleed
+    - Infers MusicXML chord symbols (`chords`) per bar / half-bar
+    - Re-frets chords into idiomatic open / low-position guitar shapes with zero duplicate strings
+    """
+    data = copy.deepcopy(quant_data)
+    analysis = data.setdefault("analysis", {})
+    sub = int(analysis.get("subdivision", 8))
+    tuning_label, _spec, open_midis = resolve_tuning(str(analysis.get("tuning") or "EADGBE"))
+    max_fret = min(12, int(analysis.get("max_fret", 12) or 12))
+    diatonic = diatonic_pitch_classes(key_name)
+
+    # Step 1: Collapse 1/16 -> 1/8 by coalescing micro-arpeggiated pick-sweeps within each 8th window
+    if sub == 16:
+        for m in data.get("measures", []):
+            old_slots = m.get("slots", [])
+            n_new = max(1, len(old_slots) // 2)
+            new_slots: list[dict[str, Any]] = []
+            for k in range(n_new):
+                s_even = old_slots[2 * k] if 2 * k < len(old_slots) else {"slot": k + 1, "notes": []}
+                s_odd = old_slots[2 * k + 1] if (2 * k + 1) < len(old_slots) else {"slot": k + 1, "notes": []}
+                merged_notes: list[dict[str, Any]] = []
+                for n in s_even.get("notes", []):
+                    nc = copy.deepcopy(n)
+                    d = int(nc.get("dur_slots", nc.get("dur_eighths", 2)))
+                    nc["dur_slots"] = max(1, (d + 1) // 2)
+                    nc["dur_eighths"] = nc["dur_slots"]
+                    merged_notes.append(nc)
+                for n in s_odd.get("notes", []):
+                    nc = copy.deepcopy(n)
+                    d = int(nc.get("dur_slots", nc.get("dur_eighths", 2)))
+                    nc["dur_slots"] = max(1, (d + 1) // 2)
+                    nc["dur_eighths"] = nc["dur_slots"]
+                    merged_notes.append(nc)
+                new_slots.append(
+                    {
+                        "slot": k + 1,
+                        "time_sec": s_even.get("time_sec", 0.0),
+                        "notes": merged_notes,
+                    }
+                )
+            m["slots"] = new_slots
+
+        analysis["subdivision"] = 8
+        grid = analysis.get("grid")
+        if isinstance(grid, dict):
+            grid["subdivision"] = 8
+            if "eighth_sec" in grid:
+                grid["slot_sec"] = grid["eighth_sec"]
+
+    # Step 2: Infer bar / half-bar chord symbols from the coalesced notes
+    chord_map = infer_measure_chords(data.get("measures", []), key_name=key_name)
+
+    # Track the active chord symbol at every (measure, slot_0based)
+    active_chord: dict[str, Any] | None = None
+    chord_list: list[dict[str, Any]] = []
+    for m in data.get("measures", []):
+        m_num = int(m["measure"])
+        slots = m.get("slots", [])
+        prev_slot_midis: set[int] = set()
+        prev_was_chord = False
+
+        for s_idx, sl in enumerate(slots):
+            if (m_num, s_idx) in chord_map:
+                active_chord = dict(chord_map[(m_num, s_idx)])
+                chord_list.append({"measure": m_num, "slot": s_idx, **active_chord})
+
+            raw_notes = sl.get("notes", [])
+            if not raw_notes:
+                prev_slot_midis = set()
+                prev_was_chord = False
+                continue
+
+            chord_pcs = set(active_chord.get("chord_pcs", [])) if active_chord else set()
+            chord_text = str(active_chord["text"]) if active_chord else None
+
+            # Prune weak out-of-key/out-of-chord harmonic bleed
+            cleaned: list[dict[str, Any]] = []
+            for n in raw_notes:
+                pc = int(n["written_midi"]) % 12
+                amp = float(n.get("amplitude", 0.5))
+                if pc not in diatonic and pc not in chord_pcs and amp < 0.45:
+                    continue
+                cleaned.append(n)
+            if not cleaned:
+                cleaned = [max(raw_notes, key=lambda x: float(x.get("amplitude", 0.5)))]
+
+            # Suppress phantom weak resonant re-triggers of an already-ringing chord
+            # (keep distinct bass walk notes and strong fresh strums!)
+            cur_midis = {int(n["written_midi"]) for n in cleaned}
+            max_amp = max(float(n.get("amplitude", 0.5)) for n in cleaned)
+            if (
+                prev_was_chord
+                and cur_midis.issubset(prev_slot_midis)
+                and (
+                    (len(cleaned) == 1 and max_amp < 0.60)
+                    or (len(cleaned) <= 2 and (s_idx % 2 == 1) and max_amp < 0.52)
+                )
+            ):
+                sl["notes"] = []
+                prev_was_chord = False
+                continue
+
+            # Stabilize multi-note chord strums onto consistent idiomatic open shapes (when in EADGBE)
+            # while leaving single-note bass hits and walking basslines 100% untouched.
+            if (
+                len(cleaned) >= 2
+                and tuning_label == "EADGBE"
+                and chord_text in OPEN_GUITAR_SHAPES
+                and chord_pcs
+            ):
+                in_chord_count = sum(1 for n in cleaned if (int(n["written_midi"]) % 12) in chord_pcs)
+                if in_chord_count >= 2 and in_chord_count >= len(cleaned) - 1:
+                    shape = OPEN_GUITAR_SHAPES[chord_text]
+                    # Pick 4 core strings on strong beats (downstrums), 3 upper strings on off-beats (upstrums)
+                    sorted_strings = sorted(shape.items(), key=lambda kv: -kv[0])  # low string 6 -> high string 1
+                    target_pairs = sorted_strings[:4] if (s_idx % 2 == 0) else sorted_strings[-3:]
+                    n_str = len(open_midis)
+                    capo_semi = int(analysis.get("capo", 0) or 0)
+                    stabilized: list[dict[str, Any]] = []
+                    for st_num, fr in target_pairs:
+                        wm = open_midis[n_str - st_num] + fr
+                        sm = wm + capo_semi
+                        stabilized.append(
+                            {
+                                "written_midi": wm,
+                                "written_name": midi_to_name(wm),
+                                "sounding_midi": sm,
+                                "sounding_name": midi_to_name(sm),
+                                "amplitude": round(max_amp, 4),
+                                "dur_slots": max(int(n.get("dur_slots", 1)) for n in cleaned),
+                                "dur_eighths": max(int(n.get("dur_slots", 1)) for n in cleaned),
+                                "string": st_num,
+                                "fret": fr,
+                            }
+                        )
+                    sl["notes"] = sorted(stabilized, key=lambda x: int(x["written_midi"]))
+                    prev_slot_midis = {int(n["written_midi"]) for n in sl["notes"]}
+                    prev_was_chord = True
+                    continue
+
+            assigned = _assign_strum_slot_frets(
+                cleaned,
+                open_midis=open_midis,
+                chord_text=chord_text,
+                tuning_label=tuning_label,
+                max_fret=max_fret,
+                max_poly=5,
+            )
+            sl["notes"] = assigned
+            prev_slot_midis = {int(n["written_midi"]) for n in assigned}
+            prev_was_chord = len(assigned) >= 2
+
+        # Clamp each strum slot's dur_slots to the gap before the next occupied slot
+        # (a fresh strum physically stops and re-strikes the strings).
+        occ_indices = [i for i, sl in enumerate(slots) if sl.get("notes")]
+        for k, idx_i in enumerate(occ_indices):
+            nxt_i = occ_indices[k + 1] if (k + 1) < len(occ_indices) else len(slots)
+            gap = max(1, nxt_i - idx_i)
+            for n in slots[idx_i]["notes"]:
+                d_cur = int(n.get("dur_slots", n.get("dur_eighths", 1)) or 1)
+                n["dur_slots"] = min(d_cur, gap)
+                n["dur_eighths"] = n["dur_slots"]
+
+    data["chords"] = chord_list
+    analysis["style"] = "strum"
+    return data

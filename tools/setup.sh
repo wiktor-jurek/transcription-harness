@@ -51,7 +51,7 @@ cat > "$ROOT/mcp/mcp-config.json" <<EOF
 EOF
 
 echo "==> 5. Syncing audio/transcription Python environment (tools/.venv, Python 3.11)..."
-(cd "$ROOT/tools" && uv sync --python 3.11 --extra dev)
+(cd "$ROOT/tools" && uv sync --python 3.11 --extra dev --extra beats --extra fingering --extra roformer --extra piano --extra video)
 
 echo "==> 6. Running doctor health check..."
 "$ROOT/tools/.venv/bin/python" "$ROOT/tools/doctor.py" || true

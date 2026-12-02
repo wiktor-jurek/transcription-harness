@@ -82,3 +82,13 @@ def test_pickup_suggestion_detects_shifted_downbeats() -> None:
         slots[downbeat + 6] = [{"written_midi": 62, "amplitude": 0.4}]
     info = detect_pickup_suggestion(slots, bar_slots=9, open_strings=dadgad)
     assert info["suggested_pickup_slots"] == 2
+
+
+def test_repeated_b_does_not_pull_phrase_away_from_confirmed_position():
+    # A single video observation establishes the hand at fret 4. In DADGAD
+    # repeated B3s can stay there or move to the second string at fret 2.
+    slots = [[{"written_midi": 59, "amplitude": 0.8}] for _ in range(12)]
+    priors = [None] * len(slots)
+    priors[5] = (5, 6.0)
+    _, frets = assign_guitar_frets_viterbi(slots, TUNINGS["DADGAD"], position_priors=priors)
+    assert [(n["string"], n["fret"]) for n in frets] == [(3, 4)] * len(slots)

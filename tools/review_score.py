@@ -48,7 +48,8 @@ from music_theory import (
     resolve_instrument_profile,
     resolve_tuning,
 )
-from score_ir import apply_patches, diff_sections, load_patches
+from score_ir import apply_patches, diff_sections, load_patches, simplify_strum_measures
+from verification_evidence import fingerprint, verification_is_current
 
 DEFAULT_SHIP_THRESHOLD = 85.0
 DEFAULT_MAX_PASSES = 2
@@ -97,30 +98,153 @@ def _apply_capped_penalties(
     return round(max(0.0, max_score - total_penalty), 2)
 
 
-def _count_xml_ties_by_measure(xml_path: Path | None) -> dict[int, int]:
-    """Count <tie type='start'/> elements per measure on Staff 1 (or all staves if single-staff)."""
+def _count_awkward_rhythms(m_el: ET.Element, divisions: int, compound_meter: bool) -> int:
+    """Count sight-reading-hostile rhythm tokens on staff 1 of one MusicXML measure.
+
+    Tokens: 16th/32nd rests, dotted 16th notes, dotted 8th-or-shorter rests in simple meter, and long
+    (>= dotted-8th) notes starting on an off-8th 16th position (hidden syncopation the eye must decode).
+    """
+    s16 = max(1, divisions // 4)
+    pos = 0
+    count = 0
+    for el in m_el:
+        if el.tag == "backup":
+            pos -= int(el.findtext("duration", "0") or 0)
+            continue
+        if el.tag == "forward":
+            pos += int(el.findtext("duration", "0") or 0)
+            continue
+        if el.tag != "note" or el.find("chord") is not None or el.find("grace") is not None:
+            continue
+        dur = int(el.findtext("duration", "0") or 0)
+        start = pos
+        pos += dur
+        if el.findtext("staff", "1") != "1":
+            continue
+        is_rest = el.find("rest") is not None
+        dotted = el.find("dot") is not None
+        ntype = el.findtext("type", "")
+        if is_rest:
+            if ntype in ("16th", "32nd") or (dotted and not compound_meter and ntype in ("eighth", "16th")):
+                count += 1
+        elif dotted and ntype in ("16th", "32nd"):
+            count += 1
+        elif divisions >= 4 and start % (2 * s16) == s16 and dur >= 3 * s16:
+            count += 1
+    return count
+
+
+def _inspect_xml_readability(xml_path: Path | None) -> dict[str, Any]:
+    """Inspect rendered MusicXML for sight-reading clutter: ties, 16th rests, dual-voice rest soup, missing TAB frets."""
+    empty = {
+        "measures": 0,
+        "ties_by_measure": {},
+        "ties_per_bar": 0.0,
+        "sixteenth_rests_per_bar": 0.0,
+        "sixteenth_events_per_bar": 0.0,
+        "dual_voice_rest_ratio": 0.0,
+        "missing_tab_frets": 0,
+        "awkward_by_measure": {},
+        "awkward_rhythms_per_bar": 0.0,
+    }
     if not xml_path or not xml_path.exists():
-        return {}
+        return empty
     try:
         root = ET.parse(xml_path).getroot()
     except ET.ParseError:
-        return {}
+        return empty
     part = root.find("part")
     if part is None:
-        return {}
+        return empty
 
-    counts: dict[int, int] = {}
-    for m_el in part.findall("measure"):
+    measures = part.findall("measure")
+    if not measures:
+        return empty
+
+    # Detect which staff number (if any) is TAB
+    tab_staves: set[str] = set()
+    first_attrs = measures[0].find("attributes")
+    if first_attrs is not None:
+        for clef in first_attrs.findall("clef"):
+            if clef.findtext("sign") == "TAB":
+                tab_staves.add(clef.attrib.get("number", "1"))
+
+    ties_by_measure: dict[int, int] = {}
+    awkward_by_measure: dict[int, int] = {}
+    divisions = 4
+    compound_meter = False
+    total_tie_events = 0
+    rests_16 = 0
+    events_16 = 0
+    dual_voice_rest_bars = 0
+    missing_tab_frets = 0
+
+    for m_el in measures:
         m_num = int(m_el.attrib.get("number", "0"))
+        attrs = m_el.find("attributes")
+        if attrs is not None:
+            if attrs.findtext("divisions"):
+                divisions = max(1, int(attrs.findtext("divisions") or 4))
+            beats_txt, beat_type_txt = attrs.findtext("time/beats"), attrs.findtext("time/beat-type")
+            if beats_txt and beat_type_txt and beats_txt.isdigit():
+                compound_meter = beat_type_txt == "8" and int(beats_txt) % 3 == 0
+        awkward_by_measure[m_num] = _count_awkward_rhythms(m_el, divisions, compound_meter)
         tie_starts = 0
+        has_v2_rest = False
+        has_v2_note = False
         for note in m_el.findall("note"):
             staff = note.findtext("staff", "1")
+            voice = note.findtext("voice", "1")
+            ntype = note.findtext("type", "")
+            is_rest = note.find("rest") is not None
+            is_chord_member = note.find("chord") is not None
+
+            if staff in tab_staves and not is_rest:
+                tech = note.find("notations/technical")
+                if tech is None or tech.find("fret") is None:
+                    missing_tab_frets += 1
+
             if staff != "1":
                 continue
-            if any(t.attrib.get("type") == "start" for t in note.findall("tie")):
-                tie_starts += 1
-        counts[m_num] = tie_starts
-    return counts
+
+            if is_rest:
+                if voice != "1":
+                    has_v2_rest = True
+                if ntype in ("16th", "32nd"):
+                    rests_16 += 1
+            else:
+                if voice != "1":
+                    has_v2_note = True
+                has_tie_start = any(t.attrib.get("type") == "start" for t in note.findall("tie"))
+                if has_tie_start:
+                    tie_starts += 1
+                if not is_chord_member:
+                    if has_tie_start:
+                        total_tie_events += 1
+                    if ntype in ("16th", "32nd"):
+                        events_16 += 1
+
+        ties_by_measure[m_num] = tie_starts
+        if has_v2_rest and has_v2_note:
+            dual_voice_rest_bars += 1
+
+    n_m = len(measures)
+    return {
+        "measures": n_m,
+        "ties_by_measure": ties_by_measure,
+        "ties_per_bar": round(total_tie_events / n_m, 3),
+        "sixteenth_rests_per_bar": round(rests_16 / n_m, 3),
+        "sixteenth_events_per_bar": round(events_16 / n_m, 3),
+        "dual_voice_rest_ratio": round(dual_voice_rest_bars / n_m, 3),
+        "missing_tab_frets": missing_tab_frets,
+        "awkward_by_measure": awkward_by_measure,
+        "awkward_rhythms_per_bar": round(sum(awkward_by_measure.values()) / n_m, 3),
+    }
+
+
+def _count_xml_ties_by_measure(xml_path: Path | None) -> dict[int, int]:
+    """Count <tie type='start'/> elements per measure on Staff 1 (or all staves if single-staff)."""
+    return dict(_inspect_xml_readability(xml_path)["ties_by_measure"])
 
 
 def _extract_verification_maps(
@@ -183,6 +307,20 @@ def _audit_pitch_sanity(
     top_line: list[tuple[int, int, int, str]] = []  # (measure, slot_1based, written_midi, written_name)
     is_polyphonic_layout = layout in FRETTED_LAYOUTS - {"bass-tab"} or layout == "piano-grand-staff"
     bass_split_midi = 60 if layout == "piano-grand-staff" else 52
+
+    # Identify recurring strong modal/borrowed pitch classes (e.g. #4 in Lydian, b7 in Mixolydian):
+    # if a non-diatonic pitch class appears >= 4 times with strong CQT confidence, treat it as modal
+    # rather than spamming medium transcription-error penalties.
+    recurring_modal_pcs: set[int] = set()
+    if diatonic_pcs is not None:
+        ook_strong_counts: dict[int, int] = {}
+        for m in measures:
+            for sl in m.get("slots", []):
+                for n in sl.get("notes", []):
+                    pc = int(n["written_midi"]) % 12
+                    if pc not in diatonic_pcs and float(n.get("cqt_confidence", n.get("amplitude", 0.5))) >= 0.70:
+                        ook_strong_counts[pc] = ook_strong_counts.get(pc, 0) + 1
+        recurring_modal_pcs = {pc for pc, cnt in ook_strong_counts.items() if cnt >= 4}
 
     for m in measures:
         m_num = int(m["measure"])
@@ -261,12 +399,18 @@ def _audit_pitch_sanity(
 
                 # 3. Out-of-key accidental spikes (audio-aware severity)
                 if diatonic_pcs is not None and (w_midi % 12) not in diatonic_pcs:
-                    if w_name in extra_names:
+                    if n.get("slide_approach"):
+                        sev, pen = "low", 0.1
+                        reason = "chromatic slide-approach chord tone"
+                    elif w_name in extra_names:
                         sev, pen = "high", 3.0
                         reason = "also flagged as extra_pitch by audio CQT residual"
                     elif n.get("low_confidence") or n.get("out_of_key"):
                         sev, pen = "medium", 1.5
                         reason = "marked low-confidence/out-of-key during extraction"
+                    elif (w_midi % 12) in recurring_modal_pcs:
+                        sev, pen = "low", 0.25
+                        reason = "recurring strong modal/borrowed tone (check if relative/modal key signature fits better)"
                     elif pe_sim is not None and float(pe_sim) >= 0.80 and not bar_flagged:
                         sev, pen = "low", 0.4
                         reason = "bar audio match is strong (likely real chromaticism)"
@@ -317,6 +461,10 @@ def _audit_pitch_sanity(
         jump_out = abs(n_midi - c_midi)
         neighbor_close = abs(n_midi - p_midi) <= 7
         same_dir_return = (c_midi - p_midi) * (c_midi - n_midi) > 0
+        # On polyphonic guitar/piano, a lone downward accompaniment note between two high melody notes
+        # (e.g. D5 -> G3 -> C#5) is normal fingerstyle counterpoint, not an octave harmonic blip.
+        if is_polyphonic_layout and c_midi < p_midi and c_midi < n_midi:
+            continue
         if jump_in >= 15 and jump_out >= 15 and neighbor_close and same_dir_return:
             sev = "high" if (jump_in >= 18 or layout in MONOPHONIC_LAYOUTS) else "medium"
             pen = 4.0 if sev == "high" else 2.0
@@ -351,7 +499,10 @@ def _audit_rhythm_cleanliness(
     measures: list[dict[str, Any]],
     is_percussion: bool,
     xml_ties: dict[int, int],
-) -> tuple[float, list[dict[str, Any]]]:
+    analysis: dict[str, Any] | None = None,
+    xml_readability: dict[str, Any] | None = None,
+    layout: str = "guitar-linked-tab",
+) -> tuple[float, list[dict[str, Any]], bool]:
     findings: list[dict[str, Any]] = []
     if not measures:
         return 0.0, [
@@ -365,7 +516,14 @@ def _audit_rhythm_cleanliness(
                 suggested_action="Re-run extract_notes.py and build_score.py.",
                 penalty=20.0,
             )
-        ]
+        ], False
+
+    subdivision = int((analysis or {}).get("subdivision", 8) or 8)
+    has_unplayable_clutter = False
+    shatter_pairs = 0
+    off8_onsets = 0
+    total_onsets = 0
+    chord_bars = 0
 
     bar_note_counts: list[tuple[int, int]] = []
     for m in measures:
@@ -374,12 +532,37 @@ def _audit_rhythm_cleanliness(
         n_count = sum(len(sl.get("notes", [])) for sl in slots)
         bar_note_counts.append((m_num, n_count))
 
+        # Track strum-shatter on 1/16 chordal guitar scores
+        if not is_percussion and subdivision == 16 and layout in FRETTED_LAYOUTS:
+            bar_has_chord = any(len(sl.get("notes", [])) >= 2 for sl in slots)
+            if bar_has_chord:
+                chord_bars += 1
+            for s_i, sl in enumerate(slots):
+                ns = sl.get("notes", [])
+                if not ns:
+                    continue
+                total_onsets += 1
+                if s_i % 2 == 1:
+                    off8_onsets += 1
+                if s_i + 1 < len(slots) and slots[s_i + 1].get("notes"):
+                    ns2 = slots[s_i + 1]["notes"]
+                    st1 = {n.get("string") for n in ns if n.get("string") is not None}
+                    st2 = {n.get("string") for n in ns2 if n.get("string") is not None}
+                    if st1 and st2 and len(st1 & st2) == 0 and (len(ns) + len(ns2) >= 3):
+                        shatter_pairs += 1
+
         # 1. Same-pitch re-trigger stutter on consecutive slots (non-percussion)
+        style_mode = str((analysis or {}).get("style") or "auto")
         if not is_percussion and len(slots) >= 2:
             stutter_streaks: dict[int, list[int]] = {}
             for s_idx in range(len(slots) - 1):
-                cur_by_p = {int(n["written_midi"]): n for n in slots[s_idx].get("notes", [])}
-                nxt_by_p = {int(n["written_midi"]): n for n in slots[s_idx + 1].get("notes", [])}
+                cur_notes = slots[s_idx].get("notes", [])
+                nxt_notes = slots[s_idx + 1].get("notes", [])
+                # In strum mode, adjacent multi-note chords are intentional down/up strums, not stutters.
+                if style_mode == "strum" and len(cur_notes) >= 2 and len(nxt_notes) >= 2:
+                    continue
+                cur_by_p = {int(n["written_midi"]): n for n in cur_notes}
+                nxt_by_p = {int(n["written_midi"]): n for n in nxt_notes}
                 for midi, n_cur in cur_by_p.items():
                     if midi in nxt_by_p:
                         dur_cur = int(n_cur.get("dur_slots", n_cur.get("dur_eighths", 1)) or 1)
@@ -453,7 +636,7 @@ def _audit_rhythm_cleanliness(
                         penalty=5.0,
                     )
                 )
-            elif med_density >= 8 and cnt <= max(1, int(0.18 * med_density)):
+            elif med_density >= 8 and cnt <= max(1, int(round(0.25 * med_density))):
                 findings.append(
                     _finding(
                         category="rhythm_cleanliness",
@@ -462,7 +645,7 @@ def _audit_rhythm_cleanliness(
                         measure=m_num,
                         slot=None,
                         summary=f"M{m_num:02d}: abrupt density drop ({cnt} note(s) vs median {med_density:.0f}/bar).",
-                        suggested_action=f"Inspect M{m_num:02d} audio via inspect_measures.py --measures {m_num} for dropped notes.",
+                        suggested_action=f"Inspect M{m_num:02d} audio via inspect_measures.py --measures {m_num} for dropped notes or an interior pause/restart.",
                         penalty=2.0,
                         details={"note_count": cnt, "median_bar_notes": med_density},
                     )
@@ -497,17 +680,159 @@ def _audit_rhythm_cleanliness(
                     )
                 )
 
+    # 5. Piece-wide strum-shatter & sight-reading clutter gate (catches unplayable 16th-note strum messes!)
+    n_bars = len(measures)
+    if not is_percussion and subdivision == 16 and layout in FRETTED_LAYOUTS and n_bars >= 4:
+        shatter_rate = shatter_pairs / n_bars
+        off8_ratio = off8_onsets / max(1, total_onsets)
+        chord_bar_ratio = chord_bars / n_bars
+        if chord_bar_ratio >= 0.65 and ((shatter_rate >= 0.75 and off8_ratio >= 0.44) or (shatter_rate >= 0.55 and off8_ratio >= 0.48)):
+            has_unplayable_clutter = True
+            findings.append(
+                _finding(
+                    category="rhythm_cleanliness",
+                    code="strum_shatter",
+                    severity="high",
+                    measure=None,
+                    slot=None,
+                    summary=(
+                        f"Systemic 16th-note strum-shatter ({shatter_rate:.2f} split chords/bar, "
+                        f"{off8_ratio:.0%} off-8th attacks across {n_bars} bars) makes this chordal guitar score unplayable to sight-read."
+                    ),
+                    suggested_action=(
+                        "Rebuild with `tools/build_score.py <bundle> --style strum` "
+                        "(coalesces pick-sweep 16th shatter onto a clean 1/8 strum grid with single-voice chords & chord symbols)."
+                    ),
+                    penalty=8.5,
+                    details={
+                        "shatter_per_bar": round(shatter_rate, 3),
+                        "off8_ratio": round(off8_ratio, 3),
+                        "chord_bar_ratio": round(chord_bar_ratio, 3),
+                    },
+                )
+            )
+
+    if xml_readability and int(xml_readability.get("measures", 0)) >= 4 and not is_percussion:
+        ties_pb = float(xml_readability.get("ties_per_bar", 0.0))
+        rests16_pb = float(xml_readability.get("sixteenth_rests_per_bar", 0.0))
+        ev16_pb = float(xml_readability.get("sixteenth_events_per_bar", 0.0))
+        dual_v2 = float(xml_readability.get("dual_voice_rest_ratio", 0.0))
+        if (
+            ties_pb >= 1.5
+            or (rests16_pb >= 1.0 and dual_v2 >= 0.70 and ev16_pb >= 6.0)
+            or (rests16_pb >= 1.0 and dual_v2 >= 0.75 and ev16_pb >= 3.5)
+        ):
+            has_unplayable_clutter = True
+            findings.append(
+                _finding(
+                    category="rhythm_cleanliness",
+                    code="unreadable_rhythm_clutter",
+                    severity="high",
+                    measure=None,
+                    slot=None,
+                    summary=(
+                        f"Severe sight-reading clutter ({ev16_pb:.1f} 16th hits/bar, {rests16_pb:.2f} 16th rests/bar, "
+                        f"{ties_pb:.2f} ties/bar, {dual_v2:.0%} dual-voice rest bars). Score is not realistically sight-readable."
+                    ),
+                    suggested_action=(
+                        "Switch to `tools/build_score.py <bundle> --style strum` (single-voice 1/8 strummed layout + chord symbols) "
+                        "or re-extract on a 1/8 grid."
+                    ),
+                    penalty=9.0,
+                    details={
+                        "ties_per_bar": ties_pb,
+                        "sixteenth_rests_per_bar": rests16_pb,
+                        "sixteenth_events_per_bar": ev16_pb,
+                        "dual_voice_rest_ratio": dual_v2,
+                    },
+                )
+            )
+
+    if xml_readability and int(xml_readability.get("measures", 0)) >= 4 and not is_percussion and not has_unplayable_clutter:
+        awk_pb = float(xml_readability.get("awkward_rhythms_per_bar", 0.0))
+        if awk_pb >= 0.6:
+            per_bar = xml_readability.get("awkward_by_measure", {}) or {}
+            worst = sorted(per_bar.items(), key=lambda kv: -int(kv[1]))[:4]
+            findings.append(
+                _finding(
+                    category="rhythm_cleanliness",
+                    code="fussy_rhythm_notation",
+                    severity="medium" if awk_pb < 1.5 else "high",
+                    measure=None,
+                    slot=None,
+                    summary=(
+                        f"{awk_pb:.2f} awkward rhythm tokens/bar (16th rests, dotted-16ths, dotted short rests, "
+                        f"off-8th syncopated long notes); worst bars {[int(k) for k, _ in worst]}."
+                    ),
+                    suggested_action=(
+                        "Prefer coarser quantization (extract_notes.py --sixteenth-snap-tol 0.3+, or a 1/8 grid) "
+                        "and check tempo/downbeat alignment; only keep 16ths the audio clearly demands."
+                    ),
+                    penalty=round(min(6.0, 4.0 * (awk_pb - 0.4)), 2),
+                    details={"awkward_rhythms_per_bar": awk_pb, "worst_bars": dict(worst)},
+                )
+            )
+
     score = _apply_capped_penalties(
         findings,
         caps={
+            "fussy_rhythm_notation": 6.0,
             "retrigger_stutter": 7.0,
             "excessive_ties": 6.0,
             "empty_interior_bar": 10.0,
             "density_cliff": 6.0,
             "ending_stub_bar": 3.0,
+            "strum_shatter": 9.0,
+            "unreadable_rhythm_clutter": 9.0,
         },
     )
-    return score, findings
+    return score, findings, has_unplayable_clutter
+
+
+def _audit_video_positions(data: dict[str, Any], manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fretting-hand positions read from the video (position_check.py) vs. the TAB."""
+    from position_check import compare_observations
+
+    if not (manifest.get("media") or {}).get("has_video"):
+        return []
+    vp = manifest.get("video_positions") or {}
+    observations = vp.get("observations") or []
+    if not observations:
+        return [
+            _finding(
+                category="playability_idiom",
+                code="position_check_pending",
+                severity="low",
+                measure=None,
+                slot=None,
+                summary="Video available but TAB hand positions have not been checked against it.",
+                suggested_action="Run `tools/position_check.py <bundle> plan`, read the crops, record observations, then `report`.",
+                penalty=0.5,
+            )
+        ]
+    out: list[dict[str, Any]] = []
+    for c in compare_observations(data, observations):
+        if c["status"] == "match":
+            continue
+        major = c["status"] == "major_mismatch"
+        bars = sorted({int(m["measure"]) for m in data["measures"] for sl in m.get("slots", []) if abs(float(sl.get("time_sec", -99)) - float(c["time_sec"])) <= 0.4})
+        out.append(
+            _finding(
+                category="playability_idiom",
+                code="video_position_mismatch",
+                severity="medium",
+                measure=bars[0] if bars else None,
+                slot=None,
+                summary=(
+                    f"{c['id']}: video shows the index finger at fret {c['index_fret']} ({c.get('confidence')}), "
+                    f"TAB places the hand at fret {c['tab_index_fret']} (bars {bars})."
+                ),
+                suggested_action="Re-run extract_notes.py (applies video position priors) or set_fret patches for those bars.",
+                penalty=2.5 if major else 1.2,
+                details={k: c[k] for k in ("id", "index_fret", "tab_index_fret", "fret_diff", "window_sec")},
+            )
+        )
+    return out
 
 
 def _audit_playability_idiom(
@@ -516,11 +841,14 @@ def _audit_playability_idiom(
     manifest: dict[str, Any],
     layout: str,
     is_percussion: bool,
+    xml_readability: dict[str, Any] | None = None,
+    has_unplayable_clutter: bool = False,
 ) -> tuple[float, list[dict[str, Any]]]:
     findings: list[dict[str, Any]] = []
     mus = manifest.get("musical", {})
     max_fret = int(mus.get("max_fret", analysis.get("max_fret", 12)) or 12)
     backend = str(analysis.get("backend") or mus.get("backend") or "auto")
+    style = str(analysis.get("style") or mus.get("style") or "auto")
 
     if is_percussion:
         for m in measures:
@@ -559,7 +887,7 @@ def _audit_playability_idiom(
         return score, findings
 
     if layout in FRETTED_LAYOUTS:
-        max_poly = 2 if layout == "bass-tab" else 4
+        max_poly = 2 if layout == "bass-tab" else (5 if style == "strum" else 6)
         prev_fretted_pos: tuple[int, float] | None = None  # (global_slot_idx, median_fret)
         global_slot = 0
 
@@ -715,15 +1043,51 @@ def _audit_playability_idiom(
                             )
                     prev_fretted_pos = (global_slot, cur_centroid)
 
+        if xml_readability and int(xml_readability.get("missing_tab_frets", 0)) > 0:
+            missing_n = int(xml_readability["missing_tab_frets"])
+            findings.append(
+                _finding(
+                    category="playability_idiom",
+                    code="missing_tab_fret",
+                    severity="high",
+                    measure=None,
+                    slot=None,
+                    summary=f"{missing_n} TAB note(s) lack explicit <string>/<fret> tags (MuseScore may auto-assign unplayable high frets).",
+                    suggested_action="Ensure every guitar note has assigned string/fret coordinates before building MusicXML.",
+                    penalty=5.0,
+                    details={"missing_tab_frets": missing_n},
+                )
+            )
+
+        if has_unplayable_clutter:
+            findings.append(
+                _finding(
+                    category="playability_idiom",
+                    code="sight_reading_unplayable",
+                    severity="high",
+                    measure=None,
+                    slot=None,
+                    summary="Score is not realistically playable to sight-read due to systemic 16th-note strum-shatter and dual-voice rest/tie clutter.",
+                    suggested_action="Rebuild with `tools/build_score.py <bundle> --style strum` for playable 8th-note single-voice chords and chord symbols.",
+                    penalty=10.0,
+                )
+            )
+
+        findings.extend(_audit_video_positions({"measures": measures}, manifest))
+
         score = _apply_capped_penalties(
             findings,
             caps={
+                "position_check_pending": 0.5,
+                "video_position_mismatch": 6.0,
                 "crowded_chord": 5.0,
                 "out_of_range_fret": 5.0,
                 "string_hop": 6.0,
                 "duplicate_string_chord": 8.0,
                 "wide_fret_span": 7.0,
                 "fret_whiplash": 6.0,
+                "missing_tab_fret": 5.0,
+                "sight_reading_unplayable": 10.0,
             },
         )
         return score, findings
@@ -823,6 +1187,36 @@ def _audit_structural_consistency(
     measures = patched_data.get("measures", [])
     sections = manifest.get("musical", {}).get("sections") or {}
 
+    # Coverage: a score that silently drops most of the recording (e.g. an over-eager "take" trim on a
+    # continuous performance) can look clean bar-by-bar while being the wrong deliverable.
+    source_dur = float((manifest.get("media") or {}).get("duration_sec") or 0.0)
+    trim = ((manifest.get("stages") or {}).get("extract_audio") or {}).get("params") or {}
+    t_start = float(trim.get("start") or 0.0)
+    t_end = float(trim.get("end") or 0.0) or source_dur
+    if source_dur >= 8.0 and (t_start > 0.0 or t_end < source_dur):
+        coverage = max(0.0, min(t_end, source_dur) - t_start) / source_dur
+        if coverage < 0.75:
+            sev = "high" if coverage < 0.5 else "medium"
+            findings.append(
+                _finding(
+                    category="structural_consistency",
+                    code="partial_source_coverage",
+                    severity=sev,
+                    measure=None,
+                    slot=None,
+                    summary=(
+                        f"Only {coverage:.0%} of the {source_dur:.1f}s source is transcribed "
+                        f"(audio trimmed to {t_start:.2f}s..{t_end:.2f}s)."
+                    ),
+                    suggested_action=(
+                        "Confirm with the user that the dropped material is a false start/duplicate take; otherwise "
+                        "re-run extract_audio.py without --start/--end (a quiet bar is not a take break)."
+                    ),
+                    penalty=8.0 if sev == "high" else 4.0,
+                    details={"coverage": round(coverage, 3), "trim_start": t_start, "trim_end": t_end},
+                )
+            )
+
     if len(measures) >= 16 and not sections:
         findings.append(
             _finding(
@@ -839,6 +1233,7 @@ def _audit_structural_consistency(
 
     sec_diffs = diff_sections(patched_data, sections=sections or None)
     for d in sec_diffs:
+        diverged_bars: list[int] = []
         for b in d.get("bar_diffs", []):
             bar_a = int(b["bar_a"])
             bar_b = int(b["bar_b"])
@@ -858,6 +1253,7 @@ def _audit_structural_consistency(
                 )
             diff_n = len(b.get("only_in_a") or []) + len(b.get("only_in_b") or [])
             if diff_n >= 4:
+                diverged_bars.append(bar_b)
                 findings.append(
                     _finding(
                         category="structural_consistency",
@@ -874,13 +1270,32 @@ def _audit_structural_consistency(
                         details={"bar_a": bar_a, "bar_b": bar_b, "only_in_a": b["only_in_a"], "only_in_b": b["only_in_b"]},
                     )
                 )
+        if len(diverged_bars) >= 3:
+            findings.append(
+                _finding(
+                    category="structural_consistency",
+                    code="section_collapse",
+                    severity="high",
+                    measure=diverged_bars[0],
+                    slot=None,
+                    summary=(
+                        f"{len(diverged_bars)} bars in {d['section_b']} ({diverged_bars}) diverge heavily from "
+                        f"{d['section_a']} — likely systemic tempo/grid drift or misaligned section boundary."
+                    ),
+                    suggested_action="Check tempo, pickup slots, and elastic grid alignment or re-extract a clean single take.",
+                    penalty=5.0,
+                    details={"diverged_bars": diverged_bars, "section_a": d["section_a"], "section_b": d["section_b"]},
+                )
+            )
 
     score = _apply_capped_penalties(
         findings,
         caps={
             "missing_sections_metadata": 1.0,
+            "partial_source_coverage": 8.0,
             "section_slot_shift": 10.0,
             "section_divergence": 8.0,
+            "section_collapse": 6.0,
         },
     )
     return score, findings
@@ -896,7 +1311,7 @@ def _audit_audio_fidelity(
             _finding(
                 category="audio_fidelity",
                 code="verification_missing",
-                severity="medium",
+                severity="high",
                 measure=None,
                 slot=None,
                 summary="renders/verification_report.json not found; audio-score fidelity is unverified.",
@@ -904,7 +1319,7 @@ def _audit_audio_fidelity(
                 penalty=6.0,
             )
         )
-        return 14.0, findings, False
+        return 0.0, findings, True
 
     has_hard_failure = False
     xml_rep = verification_report.get("musicxml", {})
@@ -968,6 +1383,20 @@ def _audit_audio_fidelity(
         )
 
     summ = audio_rep.get("summary", {})
+    if not audio_rep.get("measures") or "mean_pitch_exact_similarity" not in summ:
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="audio_evidence_missing",
+                severity="high",
+                measure=None,
+                slot=None,
+                summary="The current score has no usable source-to-render audio comparison.",
+                suggested_action="Render WAV and verify against the extraction source.",
+                penalty=20.0,
+            )
+        )
+        return 0.0, findings, True
     mean_pe = summ.get("mean_pitch_exact_similarity")
     if mean_pe is not None:
         pe_val = float(mean_pe)
@@ -986,6 +1415,66 @@ def _audit_audio_fidelity(
                     penalty=pen,
                 )
             )
+
+    mean_onset = summ.get("mean_onset_similarity")
+    if mean_onset is not None:
+        onset_val = float(mean_onset)
+        if onset_val < 0.50:
+            sev = "high" if onset_val < 0.40 else "medium"
+            pen = 5.0 if sev == "high" else 3.0
+            findings.append(
+                _finding(
+                    category="audio_fidelity",
+                    code="low_onset_alignment",
+                    severity=sev,
+                    measure=None,
+                    slot=None,
+                    summary=f"Low rhythmic onset alignment (mean_onset={onset_val:.3f} < 0.50): groove or grid is out of phase.",
+                    suggested_action="Audit tempo, meter, pickup slots, or elastic grid tracking; audition opening_ab.mp3.",
+                    penalty=pen,
+                    details={"mean_onset_similarity": onset_val},
+                )
+            )
+
+    dtw_gap = summ.get("dtw_vs_linear_gap")
+    if dtw_gap is not None and float(dtw_gap) > 0.14:
+        gap_val = float(dtw_gap)
+        sev = "high" if gap_val > 0.20 else "medium"
+        pen = 5.0 if sev == "high" else 3.0
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="tempo_drift_masked_by_dtw",
+                severity=sev,
+                measure=None,
+                slot=None,
+                summary=(
+                    f"DTW stretched away large timing drift (DTW-vs-linear pitch gap {gap_val:+.3f}): "
+                    "tempo mismatch or interior pause/restart likely."
+                ),
+                suggested_action="Check extract_notes.py pause_gaps/tempo warnings and re-extract with elastic grid or single-take trim.",
+                penalty=pen,
+                details={"dtw_vs_linear_gap": gap_val},
+            )
+        )
+
+    warped_ms = summ.get("warped_measures") or []
+    if len(warped_ms) >= 2:
+        sev = "high" if len(warped_ms) >= 4 else "medium"
+        pen = 4.0 if sev == "high" else 2.0
+        findings.append(
+            _finding(
+                category="audio_fidelity",
+                code="dtw_bar_warp",
+                severity=sev,
+                measure=int(warped_ms[0]),
+                slot=None,
+                summary=f"{len(warped_ms)} interior bar(s) needed heavy DTW warping (outside 0.78x..1.25x): {warped_ms}.",
+                suggested_action="Tempo or barlines drifted across the clip; check take boundaries and elastic grid.",
+                penalty=pen,
+                details={"warped_measures": warped_ms},
+            )
+        )
 
     rows_by_m = {int(r["measure"]): r for r in audio_rep.get("measures", []) if "measure" in r}
     for m_num in summ.get("flagged_measures", []):
@@ -1044,11 +1533,28 @@ def _audit_audio_fidelity(
             "midi_fail": 8.0,
             "midi_warn": 3.0,
             "low_global_pitch_exact": 8.0,
+            "low_onset_alignment": 5.0,
+            "tempo_drift_masked_by_dtw": 5.0,
+            "dtw_bar_warp": 4.0,
             "audio_flagged_bar": 6.0,
             "strong_pitch_residual": 1.5,
         },
     )
     return score, findings, has_hard_failure
+
+
+UPSTREAM_BLOCKER_CODES = {
+    "partial_source_coverage",
+    "verification_missing",
+    "audio_evidence_missing",
+    "low_onset_alignment",
+    "tempo_drift_masked_by_dtw",
+}
+
+
+def _upstream_blockers(findings: list[dict[str, Any]]) -> list[str]:
+    """Findings that block release before bar-level polishing."""
+    return [str(f["code"]) for f in findings if f.get("code") in UPSTREAM_BLOCKER_CODES]
 
 
 def evaluate_stop_gate(
@@ -1061,9 +1567,39 @@ def evaluate_stop_gate(
     delta_from_previous: float | None,
     ship_threshold: float,
     min_gain: float,
+    has_unplayable_clutter: bool = False,
+    upstream_blockers: list[str] | None = None,
 ) -> dict[str, Any]:
     """Deterministic anti-spiral stop decision."""
     passes_remaining = max(0, max_passes - refinement_passes_used)
+
+    if upstream_blockers:
+        return {
+            "verdict": "block_reextract",
+            "should_stop": True,
+            "stop_reason": "upstream_blocker",
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": passes_remaining,
+            "message": (
+                f"STOP & BLOCK (UPSTREAM) — {', '.join(sorted(set(upstream_blockers)))}: the deliverable is wrong "
+                "regardless of bar-level polish. Fix extraction inputs before shipping."
+            ),
+        }
+
+    if has_unplayable_clutter:
+        return {
+            "verdict": "rearrange",
+            "should_stop": False,
+            "stop_reason": "unplayable_rearrange_required",
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": passes_remaining,
+            "message": (
+                "BLOCK (UNPLAYABLE) — Systemic rhythmic/sight-reading clutter cannot be fixed by single-note patches. "
+                "Rebuild with `tools/build_score.py <bundle> --style strum` (for strummy rhythm guitar) or re-extract on a 1/8 grid."
+            ),
+        }
 
     if has_hard_failure and refinement_passes_used < max_passes:
         return {
@@ -1077,6 +1613,16 @@ def evaluate_stop_gate(
                 f"IMPROVE — Hard MusicXML/MIDI verification failure must be resolved "
                 f"({passes_remaining} polish pass(es) remaining)."
             ),
+        }
+    if has_hard_failure:
+        return {
+            "verdict": "block_reextract",
+            "should_stop": True,
+            "stop_reason": "verification_failed",
+            "passes_used": refinement_passes_used,
+            "max_passes": max_passes,
+            "passes_remaining": passes_remaining,
+            "message": "Resolve the failed MusicXML or MIDI verification before delivery.",
         }
 
     if total_score >= ship_threshold and high_count == 0:
@@ -1094,6 +1640,20 @@ def evaluate_stop_gate(
         }
 
     if refinement_passes_used >= max_passes:
+        if total_score < 72.0 or high_count >= 2:
+            return {
+                "verdict": "block_reextract",
+                "should_stop": True,
+                "stop_reason": "max_passes_reached",
+                "passes_used": refinement_passes_used,
+                "max_passes": max_passes,
+                "passes_remaining": 0,
+                "message": (
+                    f"STOP & BLOCK (LOW QUALITY) — Score {total_score:.1f}/100 ({high_count} high) remains below "
+                    f"acceptable quality (72.0) after {refinement_passes_used}/{max_passes} polish passes. "
+                    "Do NOT ship; fix upstream extraction (take trim, tempo/grid, key, or backend) before re-running."
+                ),
+            }
         return {
             "verdict": "stop_budget",
             "should_stop": True,
@@ -1108,6 +1668,19 @@ def evaluate_stop_gate(
         }
 
     if delta_from_previous is not None and delta_from_previous < min_gain:
+        if total_score < 72.0 or high_count >= 2:
+            return {
+                "verdict": "block_reextract",
+                "should_stop": True,
+                "stop_reason": "diminishing_returns",
+                "passes_used": refinement_passes_used,
+                "max_passes": max_passes,
+                "passes_remaining": passes_remaining,
+                "message": (
+                    f"STOP & BLOCK (LOW QUALITY) — Last pass gained {delta_from_previous:+.1f} pts at {total_score:.1f}/100 "
+                    f"({high_count} high). Patching cannot fix upstream extraction issues; do NOT ship — re-extract."
+                ),
+            }
         return {
             "verdict": "stop_diminishing_returns",
             "should_stop": True,
@@ -1167,16 +1740,27 @@ def review_score_data(
     measures = patched_data.get("measures", [])
     mus = manifest.get("musical", {})
     layout = str(mus.get("layout") or analysis.get("layout") or "guitar-linked-tab")
-    is_percussion = (layout == "drum-kit") or (str(analysis.get("backend") or mus.get("backend")) == "percussion")
+    is_percussion = (layout == "drum-kit") or (str(analysis.get("backend") or mus.get("backend")) in ("percussion", "adtof"))
 
     bar_scores, extra_by_measure = _extract_verification_maps(verification_report)
-    xml_ties = _count_xml_ties_by_measure(xml_path)
+    xml_readability = _inspect_xml_readability(xml_path)
+    xml_ties = dict(xml_readability["ties_by_measure"])
 
     s_pitch, f_pitch = _audit_pitch_sanity(
         measures, analysis, manifest, layout, is_percussion, bar_scores, extra_by_measure
     )
-    s_rhythm, f_rhythm = _audit_rhythm_cleanliness(measures, is_percussion, xml_ties)
-    s_play, f_play = _audit_playability_idiom(measures, analysis, manifest, layout, is_percussion)
+    s_rhythm, f_rhythm, has_unplayable_clutter = _audit_rhythm_cleanliness(
+        measures, is_percussion, xml_ties, analysis=analysis, xml_readability=xml_readability, layout=layout
+    )
+    s_play, f_play = _audit_playability_idiom(
+        measures,
+        analysis,
+        manifest,
+        layout,
+        is_percussion,
+        xml_readability=xml_readability,
+        has_unplayable_clutter=has_unplayable_clutter,
+    )
     s_struct, f_struct = _audit_structural_consistency(patched_data, manifest)
     s_audio, f_audio, has_hard_failure = _audit_audio_fidelity(verification_report)
 
@@ -1226,6 +1810,8 @@ def review_score_data(
         delta_from_previous=delta_from_previous,
         ship_threshold=ship_threshold,
         min_gain=min_gain,
+        has_unplayable_clutter=has_unplayable_clutter,
+        upstream_blockers=_upstream_blockers(all_findings),
     )
 
     return {
@@ -1247,6 +1833,106 @@ def review_score_data(
     }
 
 
+def pre_engrave_review(
+    quant_data: dict[str, Any],
+    manifest: dict[str, Any],
+    top_k: int = DEFAULT_TOP_ACTIONS,
+) -> dict[str, Any]:
+    """Fast Stage 2.5 preflight gate over extracted/quantized_measures.json before MuseScore runs.
+
+    Catches upstream extraction blockers (strum-shatter, partial source coverage, section collapse,
+    meter/key/tuning/take warnings) without requiring MusicXML or verification_report.json, and
+    without consuming polish pass budget.
+    """
+    analysis = quant_data.get("analysis", {})
+    measures = quant_data.get("measures", [])
+    mus = manifest.get("musical", {})
+    layout = str(mus.get("layout") or analysis.get("layout") or "guitar-linked-tab")
+    is_percussion = (layout == "drum-kit") or (str(analysis.get("backend") or mus.get("backend")) in ("percussion", "adtof"))
+
+    xml_readability = _inspect_xml_readability(None)
+    s_pitch, f_pitch = _audit_pitch_sanity(measures, analysis, manifest, layout, is_percussion, {}, {})
+    s_rhythm, f_rhythm, has_unplayable_clutter = _audit_rhythm_cleanliness(
+        measures, is_percussion, {}, analysis=analysis, xml_readability=xml_readability, layout=layout
+    )
+    s_play, f_play = _audit_playability_idiom(
+        measures,
+        analysis,
+        manifest,
+        layout,
+        is_percussion,
+        xml_readability=xml_readability,
+        has_unplayable_clutter=has_unplayable_clutter,
+    )
+    s_struct, f_struct = _audit_structural_consistency(quant_data, manifest)
+
+    all_findings = f_pitch + f_rhythm + f_play + f_struct
+    all_findings.sort(
+        key=lambda f: (
+            SEVERITY_ORDER.get(str(f["severity"]), 3),
+            -float(f["penalty"]),
+            f["measure"] if f["measure"] is not None else 9999,
+            f["slot"] if f["slot"] is not None else 9999,
+        )
+    )
+    upstream_blockers = _upstream_blockers(all_findings)
+    diag_warnings = list((analysis.get("diagnostics") or {}).get("warnings") or [])
+
+    high_count = sum(1 for f in all_findings if f["severity"] == "high")
+    medium_count = sum(1 for f in all_findings if f["severity"] == "medium")
+    low_count = sum(1 for f in all_findings if f["severity"] == "low")
+    pre_score = round(s_pitch + s_rhythm + s_play + s_struct, 1)
+
+    if has_unplayable_clutter:
+        verdict = "rearrange"
+        message = (
+            "BLOCK (PRE-ENGRAVE REARRANGE): Systemic 16th-note strum-shatter detected before engraving. "
+            "Build with `build_score.py --style strum` or re-extract with `--subdivision 8`."
+        )
+    elif upstream_blockers:
+        verdict = "block_reextract"
+        message = (
+            f"BLOCK (PRE-ENGRAVE RE-EXTRACT): Upstream blocker(s) {upstream_blockers} detected. "
+            "Fix extraction parameters (take trim, meter, tempo, tuning, or backend) before engraving."
+        )
+    elif diag_warnings or high_count > 0:
+        verdict = "warn"
+        message = (
+            f"PROCEED WITH CAUTION: {len(diag_warnings)} diagnostic warning(s) and {high_count} high finding(s). "
+            "Review warnings below before engraving."
+        )
+    else:
+        verdict = "proceed"
+        message = "PROCEED: Extraction preflight is clean; ready for position check (if fretted+video) and engraving."
+
+    return {
+        "mode": "pre_engrave",
+        "layout": layout,
+        "pre_engrave_score": pre_score,
+        "max_score": 80.0,
+        "verdict": verdict,
+        "should_block": verdict in ("rearrange", "block_reextract"),
+        "message": message,
+        "upstream_blockers": upstream_blockers,
+        "diagnostic_warnings": diag_warnings,
+        "counts": {"total": len(all_findings), "high": high_count, "medium": medium_count, "low": low_count},
+        "dimensions": {
+            "pitch_sanity": {"score": s_pitch, "max": 20.0, "findings_count": len(f_pitch)},
+            "rhythm_cleanliness": {"score": s_rhythm, "max": 20.0, "findings_count": len(f_rhythm)},
+            "playability_idiom": {"score": s_play, "max": 20.0, "findings_count": len(f_play)},
+            "structural_consistency": {"score": s_struct, "max": 20.0, "findings_count": len(f_struct)},
+        },
+        "top_actions": [f for f in all_findings if f["severity"] in ("high", "medium")][:top_k],
+        "findings": all_findings,
+    }
+
+
+def _extraction_id(manifest: dict[str, Any]) -> str:
+    """Identity of the extraction the score was built from (input hash + run time of extract_notes)."""
+    st = (manifest.get("stages") or {}).get("extract_notes") or {}
+    return f"{st.get('input_hash', '')}@{st.get('completed_at', '')}"
+
+
 def _update_review_history(
     manifest: dict[str, Any],
     score_hash: str,
@@ -1256,13 +1942,20 @@ def _update_review_history(
     min_gain: float,
     reset_budget: bool,
 ) -> tuple[int, float | None, list[dict[str, Any]]]:
-    """Update idempotent pass history keyed by score_hash so read-only re-runs don't burn passes."""
+    """Update idempotent pass history keyed by score_hash so read-only re-runs don't burn passes.
+
+    Polish passes are patches on top of one extraction: a fresh extract_notes run starts a new baseline.
+    """
     rev = manifest.setdefault("review", {})
     history: list[dict[str, Any]] = [] if reset_budget else list(rev.get("history") or [])
+    extraction_id = _extraction_id(manifest)
+    if history and history[-1].get("extraction_id") != extraction_id:
+        history = []
 
     snap = {
         "pass_index": len(history),
         "score_hash": score_hash,
+        "extraction_id": extraction_id,
         "total_score": report["total_score"],
         "dimensions": {k: v["score"] for k, v in report["dimensions"].items()},
         "high_count": report["counts"]["high"],
@@ -1306,6 +1999,12 @@ def main() -> int:
     parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_ACTIONS, help=f"Max top actions to surface per pass (default: {DEFAULT_TOP_ACTIONS})")
     parser.add_argument("--no-record", action="store_true", help="Do not update manifest.json review pass history or write renders/score_review.json")
     parser.add_argument("--reset-budget", action="store_true", help="Reset review pass history in manifest.json and start a fresh baseline")
+    parser.add_argument(
+        "--pre-engrave",
+        action="store_true",
+        help="Fast Stage 2.5 extraction preflight gate over quantized_measures.json before MuseScore runs (does not consume polish passes)",
+    )
+    parser.add_argument("--auditioned", action="store_true", help="Record a successful review of the current opening A/B")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report to stdout")
     args = parser.parse_args()
 
@@ -1321,16 +2020,60 @@ def main() -> int:
     quant_data = json.loads(quant_path.read_text(encoding="utf-8"))
     patches_doc = load_patches(bundle)
     patched_data, _ = apply_patches(quant_data, patches_doc)
+    mus = manifest.get("musical", {})
+    style = str(mus.get("style") or patched_data.get("analysis", {}).get("style") or "auto")
+    layout = str(mus.get("layout") or patched_data.get("analysis", {}).get("layout") or "guitar-linked-tab")
+    if style == "strum" and layout in ("guitar-linked-tab", "guitar-standard", "guitar-tab"):
+        key_written = str(mus.get("key_written") or "C")
+        patched_data = simplify_strum_measures(patched_data, key_name=key_written)
+
+    if args.pre_engrave:
+        pre = pre_engrave_review(patched_data, manifest, top_k=args.top_k)
+        pre["bundle"] = str(bundle)
+        if args.json:
+            emit_json(pre)
+        else:
+            print(f"=== Extraction Preflight Gate (--pre-engrave): {stem} ===")
+            print(f"Pre-Engrave Score: {pre['pre_engrave_score']:.1f} / 80.0 | Verdict: {pre['verdict'].upper()}")
+            print(f"Gate: {pre['message']}")
+            if pre["diagnostic_warnings"]:
+                print("\nExtraction Diagnostics:")
+                for w in pre["diagnostic_warnings"]:
+                    print(f"  - {w}")
+            if pre["top_actions"]:
+                print(f"\nTop {len(pre['top_actions'])} Pre-Engrave Findings:")
+                for idx, act in enumerate(pre["top_actions"], start=1):
+                    print(f"  {idx}. [{act['severity'].upper()}] ({act['code']}) {act['summary']}")
+                    print(f"     -> {act['suggested_action']}")
+        return 2 if pre["should_block"] else 0
 
     xml_path = bundle / "score" / f"{stem}.musicxml"
     patches_path = bundle / "score" / "patches.json"
     ver_path = bundle / "renders" / "verification_report.json"
     ver_report = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.exists() else None
+    if ver_report and (
+        not verification_is_current(bundle, ver_report)
+        or not ver_report.get("evidence", {}).get("render_current")
+        or not ver_report.get("evidence", {}).get("extraction_source_current")
+    ):
+        ver_report = None
+
+    opening_hash = fingerprint(bundle / "renders" / f"{stem}_opening_ab.mp3")
+    audition_evidence = (
+        {"opening_sha256": opening_hash, "verification_sha256": fingerprint(ver_path)}
+        if opening_hash and ver_report else None
+    )
+    if args.auditioned:
+        if not audition_evidence or args.no_record:
+            emit_error("A current opening A/B and verification report are required to record audition.", as_json=args.json)
+            return 1
+        manifest.setdefault("review", {})["audition"] = audition_evidence
 
     score_hash = compute_stage_hash(
         [quant_path, patches_path, xml_path],
         {
             "layout": manifest["musical"].get("layout"),
+            "style": manifest["musical"].get("style", "auto"),
             "key_written": manifest["musical"].get("key_written"),
             "capo": manifest["musical"].get("capo"),
             "tuning": manifest["musical"].get("tuning"),
@@ -1340,6 +2083,8 @@ def main() -> int:
 
     # First compute rubric scores
     prev_hist = [] if args.reset_budget else list(manifest.get("review", {}).get("history") or [])
+    if prev_hist and prev_hist[-1].get("extraction_id") != _extraction_id(manifest):
+        prev_hist = []
     if prev_hist and prev_hist[-1].get("score_hash") == score_hash:
         est_passes = max(0, len(prev_hist) - 1)
         est_delta = (
@@ -1390,6 +2135,10 @@ def main() -> int:
             delta = None
 
     has_hard_failure = any(f["code"] in ("musicxml_fail", "midi_fail") for f in report["findings"])
+    has_unplayable_clutter = any(
+        f["code"] in ("strum_shatter", "unreadable_rhythm_clutter", "sight_reading_unplayable")
+        for f in report["findings"]
+    )
     report["delta_from_previous"] = delta
     report["score_hash"] = score_hash
     report["bundle"] = str(bundle)
@@ -1403,8 +2152,21 @@ def main() -> int:
         delta_from_previous=delta,
         ship_threshold=args.ship_threshold,
         min_gain=args.min_gain,
+        has_unplayable_clutter=has_unplayable_clutter,
+        upstream_blockers=_upstream_blockers(report["findings"]),
     )
     report["history"] = history
+    report["opening_auditioned"] = bool(
+        audition_evidence and manifest.get("review", {}).get("audition") == audition_evidence
+    )
+    gate = report["stop_gate"]
+    if gate["verdict"] in ("ship", "stop_budget"):
+        if report["total_score"] < 75:
+            gate.update(verdict="block_reextract", stop_reason="below_critic_threshold",
+                        message="Score is below the 75-point minimum for delivery.")
+        elif not report["opening_auditioned"]:
+            gate.update(verdict="needs_audition", stop_reason="opening_not_auditioned",
+                        message="Listen to the current opening A/B and record the audition before delivery.")
 
     if not args.no_record:
         out_path = bundle / "renders" / "score_review.json"

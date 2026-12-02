@@ -22,44 +22,54 @@ Check if `tools/.venv/bin/python` exists:
 
 ## Stage 1 - Musical Intake Q&A (`musical-intake`)
 
-1. Probe the media in `ingest/` with `ffprobe`.
+1. Probe the media in `ingest/` with `ffprobe` (and if video is present, grab 4–6 quick preview frames so you already see the instrument, capo fret, and playing style before asking).
 2. Run 1 short intake round with the user (title, composer, instrument(s) & solo vs. mix, meter/feel, key if pitched, layout, tuning/capo if plucked strings).
 3. Run `tools/init_transcription.py` with the confirmed flags to move media into `transcriptions/<slug>/source/` and generate `manifest.json` + `intake.md` (automatically selecting instrument profile, backend, and layout).
-
-## Stage 1.5 - Tooling & Research Check (`extend-harness`)
-
-Before blindly running defaults on an unfamiliar instrument or demanding recording (e.g., heavily ornamented Irish tin whistle, jazz drum kit, classical piano, dense multi-instrument mix):
-- Decide whether the built-in backends (`polyphonic`, `monophonic`, `percussion`) are the right fit OR whether researching and integrating a specialized open-source model/DSP tool will materially raise accuracy.
-- If you add a new backend, profile, or engraving capability, wire it cleanly into `tools/` + `tests/` per [`extend-harness`](../extend-harness/SKILL.md).
+4. Check `tools/doctor.py --json` capabilities so if an installed specialist fits the piece (e.g. `roformer` for vocal+guitar mixes, `transkun` for solo piano, `adtof` for drums), you pick it up front; otherwise run the fast built-in baseline first and invoke [`extend-harness`](../extend-harness/SKILL.md) if preflight or verification fidelity is weak.
 
 ## Stage 2 - Audio, Video & Note Extraction (`audio-video-extraction`)
 
-1. Run `tools/extract_audio.py transcriptions/<slug>` (reads `mix_type` from `manifest.json`; runs Demucs automatically only for `mix`).
-2. If video is present, run `tools/extract_frames.py transcriptions/<slug> --interval 3.0 --contact-sheet` and visually verify technique, hand position, or capo fret.
-3. Run `tools/extract_notes.py transcriptions/<slug>` (auto-selects backend, pitch range, tuning calibration, phrase-local DP grid, and Viterbi fretting when applicable).
-4. Inspect `extracted/score_view.txt` and `analysis.json` (key candidates, section suggestions, pickup/drift diagnostics). Update `manifest.json` + `intake.md` if verified truth differs from intake guesses.
+1. Run `tools/extract_audio.py transcriptions/<slug>` (reads `mix_type` from `manifest.json`; skips separation for `solo`; use `--separator roformer` for vocal+guitar mixes or `--model htdemucs_6s` for full-band mixes with guitar/piano).
+2. If video is present, run `tools/extract_frames.py transcriptions/<slug> --interval 3.0 --contact-sheet` and visually verify technique, hand position, capo fret, and neck bounding box.
+3. Run `tools/extract_notes.py transcriptions/<slug>` (auto-selects backend, pitch range, tuning calibration, neural/DP grid, and Viterbi fretting when applicable).
+4. **Stage 2.5 - Extraction Preflight Gate (before MuseScore):** Run:
+   ```bash
+   tools/.venv/bin/python tools/review_score.py transcriptions/<slug> --pre-engrave
+   ```
+   Inspect `extracted/score_view.txt` and `extracted/analysis.json`. Fix upstream blockers *now* (does not consume polish passes): meter/tuning/key mismatches, multi-take pause gaps, pickup offset, `partial_source_coverage`, `section_collapse`, or `strum_shatter` (plan `--style strum` or `--subdivision 8`). Update `manifest.json` + `intake.md` with verified truth.
+5. **Stage 2.6 - Video Fretboard Position Check (fretted layouts with video; before engraving & patching):** pitch alone can't tell which string a note is on, so lock hand positions *before* building or patching:
+   ```bash
+   tools/.venv/bin/python tools/position_check.py transcriptions/<slug> plan --neck-bbox x0,y0,x1,y1   # bbox once, from frames/contact_sheet.jpg (include the nut + ~12 frets)
+   ```
+   - Open `inspect/positions/contact_sheet.jpg` (and the full-size `CPxx.jpg` crops) and, **without looking at `tab_claim`**, read the fret under the index finger (the fretting finger nearest the nut). Count frets from the 3/5/7/9 dots and the 12th-fret double dot, then record each one:
+     `position_check.py <bundle> record --id CPxx --index-fret N --confidence high|medium|low` (or `--unclear` for motion blur).
+   - Run `position_check.py <bundle> report`. On mismatches, re-run **`tools/extract_notes.py transcriptions/<slug> --refret-only`** (applies observations as fret priors in `<1s` without re-extracting audio; pitches never change), then `plan` again: it only adds new checkpoints where the TAB moved. Repeat until `report` shows no mismatches and `plan` adds no or few checkpoints (usually 2–4 rounds).
 
 ## Stage 3 - Build, Verify & Closed-Loop Refine (`musescore-engraving`)
 
-1. Build MusicXML via `tools/build_score.py transcriptions/<slug>`.
-2. Render `.mscz`, 150-DPI PNGs, PDF, MIDI, and WAV via `tools/render_verify.py transcriptions/<slug>`.
-3. Run the deterministic closed-loop verifier:
-   ```bash
-   tools/.venv/bin/python tools/verify_score.py transcriptions/<slug>
-   ```
+1. Build MusicXML via `tools/build_score.py transcriptions/<slug>` (pass `--style strum` for strummy rhythm-guitar songs).
+2. Render `.mscz`, 150-DPI PNGs, PDF, MIDI, WAV, and `renders/<slug>_opening_ab.mp3` via `tools/render_verify.py transcriptions/<slug>`.
+3. **Early Opening A/B Audition + Closed-Loop Verification:**
+   - Audition `renders/<slug>_opening_ab.mp3` right away to catch meter, tempo, capo, or start-offset issues before spending time patching.
+   - Run the deterministic closed-loop verifier (caches source WAV CQT automatically):
+     ```bash
+     tools/.venv/bin/python tools/verify_score.py transcriptions/<slug>
+     ```
 4. If bars are flagged (or `diff-sections` / residuals highlight missing/extra notes):
    - Run `tools/inspect_measures.py transcriptions/<slug> --flagged` for A/B audio slices, beat frames, and pitch-exact residual proposals.
-   - Apply surgical edits via `tools/patch_score.py transcriptions/<slug> try-patch --patch '...'` so every patch is verified monotonically against the source audio.
+   - Apply surgical edits via `tools/patch_score.py transcriptions/<slug> try-patch --patch '...'` (uses fast `--audio-only` rendering by default; pass `--per-bar` for multi-bar batches to keep passing bars and drop only regressing ones in one pass).
+   - After an accepted batch of `try-patch` edits, run a full `tools/render_verify.py transcriptions/<slug>` to refresh PNGs, PDF, and `opening_ab.mp3`.
    - If built-in extraction fundamentally struggles with the instrument, pivot to [`extend-harness`](../extend-harness/SKILL.md) to research and add a stronger backend.
 5. **Bounded Weirdness & Quality Rubric Pass:** Run:
    ```bash
    tools/.venv/bin/python tools/review_score.py transcriptions/<slug>
    ```
-   - Inspect `renders/score_review.json` (5 dimensions × 20 pts = 100 pts) and its `top_actions` (max 5 anomalies such as re-trigger stutters, string hops, fret whiplash, semitone crunches, octave blips, crowded chords, or section shifts).
+   - Inspect `renders/score_review.json` (5 dimensions × 20 pts = 100 pts) and its `top_actions` (max 5 anomalies).
    - **Follow `stop_gate.should_stop` strictly to prevent recursive spirals:**
+     - If `verdict` is `rearrange` or `block_reextract`, **do NOT ship** — fix upstream extraction or rebuild with `--style strum`.
      - Stop immediately if score `>= 85` with `0 high` findings, or `2/2` polish passes are used, or the last pass gained `< +3.0` pts.
-     - Otherwise fix up to 3–5 top `high`/`medium` items via `patch_score.py try-patch` (skipping any edit rolled back for hurting audio fidelity) and re-run `review_score.py`.
-6. **Fresh-context Critic Review:** Run an independent verification pass inspecting `renders/verification_report.json`, `renders/score_review.json`, every `renders/<slug>-*.png` page, and any `inspect/` frames before delivering.
+     - Otherwise fix up to 3–5 top `high`/`medium` items via `patch_score.py try-patch --per-bar` (skipping any edit rolled back for hurting audio fidelity), refresh full render, and re-run `review_score.py`.
+6. **Fresh-context Critic Review:** Run an independent verification pass inspecting `manifest.json`, `renders/verification_report.json`, `renders/score_review.json`, `renders/<slug>_opening_ab.mp3` (record with `review_score.py <bundle> --auditioned`), every `renders/<slug>-*.png` page, and any `inspect/` frames before delivering.
 
 ## Stage 4 - Present & Refine Live via MuseScore MCP
 

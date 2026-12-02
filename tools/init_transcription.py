@@ -21,6 +21,7 @@ from manifest import (
     VALID_FEELS,
     VALID_LAYOUTS,
     VALID_MIX_TYPES,
+    VALID_STYLES,
     default_manifest,
     emit_error,
     emit_json,
@@ -104,12 +105,13 @@ def main() -> int:
     parser.add_argument("--mix-type", default="solo", choices=sorted(VALID_MIX_TYPES), help="solo or mix")
     parser.add_argument("--meter", default="4/4", help="Time signature, e.g. 4/4, 6/8, 9/8, 3/4")
     parser.add_argument("--feel", default="steady", choices=sorted(VALID_FEELS), help="steady or rubato")
+    parser.add_argument("--style", default="auto", choices=sorted(VALID_STYLES), help="Guitar arrangement style: auto, fingerstyle, or strum")
     parser.add_argument("--key", default="C", help="Written key relative to capo (e.g. F#m, D, Em)")
     parser.add_argument("--key-sounding", default="", help="Sounding key (defaults to --key)")
     parser.add_argument("--tuning", default="", help="String tuning name or pitches (only for plucked strings)")
     parser.add_argument("--capo", type=int, default=0, help="Capo fret (default: 0)")
     parser.add_argument("--max-fret", type=int, default=12, help="Highest expected fret above capo (default: 12)")
-    parser.add_argument("--subdivision", type=int, default=8, choices=[8, 16], help="Grid subdivision (8 or 16)")
+    parser.add_argument("--subdivision", type=int, default=8, choices=[8, 12, 16, 24], help="Grid subdivisions per whole note")
     parser.add_argument("--layout", default="", choices=["", *sorted(VALID_LAYOUTS)], help="Score layout (default: inferred from --instrument)")
     parser.add_argument("--sections", default="", help="Comma-separated bar:label marks, e.g. 1:A,9:B")
     parser.add_argument("--notes", default="", help="Extra musical notes")
@@ -164,6 +166,7 @@ def main() -> int:
             "mix_type": args.mix_type,
             "meter": args.meter,
             "feel": args.feel,
+            "style": args.style,
             "key_written": args.key,
             "key_sounding": args.key_sounding or args.key,
             "tuning": resolved_tuning,

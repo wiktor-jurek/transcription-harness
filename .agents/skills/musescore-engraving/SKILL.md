@@ -19,6 +19,14 @@ tools/.venv/bin/python tools/build_score.py transcriptions/<slug> \
 
 Supported `--layout` values: `guitar-linked-tab` (default), `guitar-standard`, `guitar-tab`, `bass-tab`, `bass-staff`, `piano-grand-staff`, `lead-sheet`, `drum-kit`.
 
+For **strummy rhythm-guitar songs** (chord strumming + walking basslines, singer-songwriter acoustic accompaniment), pass `--style strum`:
+
+```bash
+tools/.venv/bin/python tools/build_score.py transcriptions/<slug> --style strum
+```
+
+`--style strum` coalesces 16th-note pick-sweep shatter onto a clean 1/8 rhythmic grid (preserving 8th-note bass walks), emits MusicXML `<harmony>` chord symbols above the staff, re-frets into open/low-position guitar shapes (`frets 0..5`), and engraves in a single clean voice with beamed TAB stems (eliminating dual-voice 16th-rest clutter).
+
 ## 2. Render & Run Closed-Loop Verification
 
 ```bash
@@ -47,12 +55,16 @@ When `verify_score.py` flags weak bars (or visual inspection spots a wrong note/
    ```bash
    tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> view --measures 1-8
    tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> diff-sections
-   # Monotonic hill-climbing trial: rebuilds, re-renders, re-verifies, and auto-rolls back if pitch_exact regresses!
+   # Monotonic hill-climbing trial (uses fast --audio-only render + source CQT cache; pass --per-bar for multi-bar batches):
    tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> try-patch --patch \
      '{"op":"add_note","measure":1,"slot":1,"pitch":"F#2","dur_slots":3}'
+   # Batch multiple independent bar fixes in one render/verify pass (keeps improving bars, drops only regressing ones):
+   tools/.venv/bin/python tools/patch_score.py transcriptions/<slug> try-patch --per-bar --patch '[...]'
    ```
    Supported ops: `delete_note`, `add_note`, `replace_slot`, `set_fret`, `set_duration`, `set_articulation`, `shift_measure`, `copy_measure`, `transpose_measure`, `clear_measure`, `insert_measure`, `delete_measure`.
-3. Confirm the pitch-exact CQT residual hypotheses (`missing_pitch` / `extra_pitch`) drop and `verify_score.py` stays clean.
+3. After accepting patches, run a full `tools/render_verify.py transcriptions/<slug>` to refresh PNGs, PDF, and `opening_ab.mp3`, and confirm the pitch-exact CQT residual hypotheses (`missing_pitch` / `extra_pitch`) drop and `verify_score.py` stays clean.
+
+When a player confirms a complete TAB grip, record the attacks in a `replace_slot` patch with `"confirmed_tab": true`. Supply the written pitch, string, fret and duration for each attack. The verifier checks the final exported TAB across voices at that measure and slot, including an independently voiced bass. Use this flag only for an exact reference. A camera estimate of the index-finger position belongs in the video position observations. If the bar numbering or subdivision changes, update the reference location.
 
 ## 4. Bounded Weirdness & Quality Rubric Pass (`review_score.py`)
 
@@ -78,15 +90,17 @@ tools/.venv/bin/python tools/review_score.py transcriptions/<slug>
 - **Ship threshold:** Stop when `total_score >= 85` with `0 high`-severity findings (or when only `low`-severity notes remain).
 - **Hard pass cap:** At most **2 polish passes** after the baseline review (`--max-passes 2`).
 - **Diminishing-returns cutoff:** Stop immediately if the previous pass gained `< +3.0` rubric points (`--min-gain 3.0`).
+- **Unplayable sight-reading block (`verdict: "rearrange"`):** If `review_score.py` detects systemic 16th-note `strum_shatter` or `unreadable_rhythm_clutter` (dense 16th rests, ties, dual-voice rest collisions), it outputs `BLOCK (UNPLAYABLE)` instead of shipping. Do **not** waste `try-patch` edits — rebuild with `build_score.py --style strum` or re-extract on a `1/8` grid first.
 - **Top-K focus:** Fix at most the top 3–5 `high`/`medium` items from `top_actions` per pass via `patch_score.py try-patch`.
 - **Audio truth wins:** If `try-patch` rolls back a weirdness cleanup because it hurts audio `pitch_exact`, keep the original note — it is real music (e.g. an intentional passing tone or voicing), not an artifact.
 
 ## 5. Mandatory Fresh-Context Critic Check
 
-Before delivering to the user, perform an independent visual + metric critique (ideally via a fresh-context Verifier subagent given only `manifest.json`, `renders/verification_report.json`, `renders/score_review.json`, every `renders/<slug>-*.png` page, and any `inspect/` strips):
-- Confirm `verify_score.py` reports `musicxml.status == "pass"` and no major MIDI pitch shift.
-- Confirm `review_score.py` has reached `stop_gate.should_stop == true` (either shipped >= 85 or stopped cleanly at budget/diminishing returns).
-- Visually inspect every PNG page for clef readability, realistic TAB frets, beaming (`3+3+3` in `9/8`), tempo, capo header, and rehearsal marks.
+Before delivering to the user, perform an independent visual, audio, and metric critique (ideally via a fresh-context Verifier subagent given only `manifest.json`, `renders/verification_report.json`, `renders/score_review.json`, every `renders/<slug>-*.png` page, `renders/<slug>_opening_ab.mp3`, and any `inspect/` strips):
+- Confirm `verify_score.py` reports `musicxml.status == "pass"`, no major MIDI pitch shift, `mean_onset_similarity >= 0.50`, and `dtw_vs_linear_gap <= 0.14` (DTW must not be hiding tempo drift or an interior pause/restart).
+- Confirm `review_score.py` has reached `stop_gate.should_stop == true` AND **BLOCK** any score with `total_score < 75` or `verdict in ("rearrange", "block_reextract")`.
+- **Audition `renders/<slug>_opening_ab.mp3`** (original opening vs. rendered opening) to confirm groove, meter (`3/4` vs `4/4`), capo pitch, and clean playback before shipping. Never return `SHIP` without listening.
+- Visually inspect every PNG page for clef readability, realistic TAB frets, beaming (`3+3+3` in `9/8`, clean beamed TAB), tempo, capo header, and rehearsal marks.
 
 ## 6. Live Editing via MuseScore MCP (`lenborje/musescore-mcp`)
 
