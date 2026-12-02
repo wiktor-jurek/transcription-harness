@@ -43,6 +43,26 @@ def fret_position_ratio(fret: float) -> float:
     return 1.0 - (2.0 ** (-float(fret) / 12.0))
 
 
+def _projective_c(
+    ref_fret: float,
+    anchor_u: float | None,
+    anchor_fret: float | None,
+) -> float:
+    if (
+        anchor_u is not None
+        and anchor_fret is not None
+        and 0.02 < float(anchor_u) < 0.98
+        and 0.0 < float(anchor_fret) < float(ref_fret)
+    ):
+        u1 = float(anchor_u)
+        s1 = fret_position_ratio(anchor_fret)
+        s_ref = fret_position_ratio(ref_fret)
+        denom = u1 * (s1 - s_ref)
+        c = (s_ref * u1 - s1) / denom if abs(denom) > 1e-6 else 0.0
+        return float(np.clip(c, -0.72, 3.0))
+    return 0.0
+
+
 def neck_u_to_fret(
     u: float,
     *,
@@ -61,18 +81,8 @@ def neck_u_to_fret(
     """
     u_clamped = float(np.clip(u, 0.0, 1.35))
     s_ref = fret_position_ratio(ref_fret)
-    if (
-        anchor_u is not None
-        and anchor_fret is not None
-        and 0.02 < float(anchor_u) < 0.98
-        and 0.0 < float(anchor_fret) < float(ref_fret)
-    ):
-        u1 = float(anchor_u)
-        s1 = fret_position_ratio(anchor_fret)
-        denom = u1 * (s1 - s_ref)
-        c = (s_ref * u1 - s1) / denom if abs(denom) > 1e-6 else 0.0
-        # Guard against pole inside [0, 1.35]
-        c = float(np.clip(c, -0.72, 3.0))
+    c = _projective_c(ref_fret, anchor_u, anchor_fret)
+    if abs(c) > 1e-9:
         frac = (s_ref * (1.0 + c) * u_clamped) / max(1e-6, 1.0 + c * u_clamped)
     else:
         frac = u_clamped * s_ref
@@ -80,6 +90,108 @@ def neck_u_to_fret(
     abs_fret = -12.0 * math.log2(max(1e-6, 1.0 - frac))
     rel_fret = max(0.0, abs_fret - float(capo))
     return float(min(float(max_fret), rel_fret))
+
+
+def fret_to_neck_u(
+    abs_fret: float,
+    *,
+    ref_fret: float = 12.0,
+    anchor_u: float | None = None,
+    anchor_fret: float | None = None,
+) -> float:
+    """Exact inverse of ``neck_u_to_fret``: map absolute fret number to normalized ``u`` along nut -> ref."""
+    s = fret_position_ratio(abs_fret)
+    s_ref = fret_position_ratio(ref_fret)
+    c = _projective_c(ref_fret, anchor_u, anchor_fret)
+    denom = s_ref * (1.0 + c) - c * s
+    if abs(denom) < 1e-9:
+        return 0.0
+    return float(s / denom)
+
+
+def render_calibration_overlay(
+    video_path: Path,
+    out_path: Path,
+    *,
+    nut_xy: tuple[float, float],
+    ref_xy: tuple[float, float],
+    ref_fret: float = 12.0,
+    capo: int = 0,
+    anchor_u: float | None = None,
+    anchor_fret: float | None = None,
+    sample_sec: float | None = None,
+) -> bool:
+    """Render calibrated neck axis and projected 12-TET fret ticks onto a reference video frame.
+
+    Enables a 1-second visual sanity check that projected fret lines align with the real fret wires
+    before trusting auto-tracked hand-position observations.
+    """
+    try:
+        import cv2
+    except ImportError:
+        return False
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return False
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    dur = total / max(fps, 1.0)
+    ts = sample_sec if sample_sec is not None else min(5.0, max(0.5, 0.25 * dur))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(total - 1, int(round(ts * fps)))))
+    ok, img = cap.read()
+    cap.release()
+    if not ok or img is None:
+        return False
+
+    dx = ref_xy[0] - nut_xy[0]
+    dy = ref_xy[1] - nut_xy[1]
+    length = math.hypot(dx, dy)
+    if length < 10.0:
+        return False
+    # Unit perpendicular vector for drawing fret ticks across the neck
+    px, py = -dy / length, dx / length
+    tick_half = max(14.0, min(36.0, length * 0.09))
+
+    # Draw neck centerline
+    cv2.line(
+        img,
+        (int(round(nut_xy[0])), int(round(nut_xy[1]))),
+        (int(round(ref_xy[0])), int(round(ref_xy[1]))),
+        (80, 220, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    max_draw = int(round(ref_fret))
+    for abs_f in range(0, max_draw + 1):
+        u = fret_to_neck_u(abs_f, ref_fret=ref_fret, anchor_u=anchor_u, anchor_fret=anchor_fret)
+        cx = nut_xy[0] + u * dx
+        cy = nut_xy[1] + u * dy
+        p0 = (int(round(cx - tick_half * px)), int(round(cy - tick_half * py)))
+        p1 = (int(round(cx + tick_half * px)), int(round(cy + tick_half * py)))
+        is_capo = capo > 0 and abs_f == capo
+        is_dot = abs_f in (0, 3, 5, 7, 9, 12)
+        color = (255, 255, 0) if is_capo else ((0, 230, 255) if is_dot else (220, 220, 220))
+        thick = 3 if (is_capo or abs_f in (0, 12)) else (2 if is_dot else 1)
+        cv2.line(img, p0, p1, color, thick, cv2.LINE_AA)
+        if is_capo or is_dot or abs_f == capo + 1:
+            rel_f = abs_f - capo
+            lbl = "CAPO" if is_capo else ("NUT" if abs_f == 0 else str(rel_f))
+            tx = int(round(cx - (tick_half + 14) * px))
+            ty = int(round(cy - (tick_half + 14) * py))
+            cv2.putText(img, lbl, (tx - 10, ty + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(img, lbl, (tx - 10, ty + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
+
+    mode_lbl = (
+        f"Projective 3-pt (anchor fret {anchor_fret:g}, capo {capo})"
+        if anchor_u is not None and anchor_fret is not None
+        else f"Orthographic 2-pt (capo {capo}) - pass --anchor-xy/--anchor-fret if ticks drift"
+    )
+    cv2.rectangle(img, (0, 0), (img.shape[1], 30), (15, 15, 20), -1)
+    cv2.putText(img, f"Neck Calibration Check @ {ts:.1f}s | {mode_lbl}", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (120, 240, 255), 1, cv2.LINE_AA)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    return bool(cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 92]))
 
 
 def project_point_onto_neck(
@@ -506,6 +618,10 @@ def track_video(
             "nut_xy": [round(nut_xy[0], 1), round(nut_xy[1], 1)],
             "ref_xy": [round(ref_xy[0], 1), round(ref_xy[1], 1)],
             "ref_fret": ref_fret,
+            "anchor_xy": [round(anchor_xy[0], 1), round(anchor_xy[1], 1)] if anchor_xy is not None else None,
+            "anchor_fret": anchor_fret,
+            "anchor_u": round(anchor_u, 4) if anchor_u is not None else None,
+            "used_projective_anchor": bool(anchor_u is not None and anchor_fret is not None),
             "nut_side": resolved_side,
             "neck_length_px": round(neck_len_px, 1),
             "used_manifest_bbox": bbox is not None,
@@ -557,10 +673,21 @@ def main() -> int:
 
     mus = manifest.get("musical", {})
     vp = manifest.setdefault("video_positions", {})
+    saved_cal = vp.get("calibration") or {}
     bbox = vp.get("neck_bbox")
     capo = int(mus.get("capo", 0) or 0)
     max_fret = int(mus.get("max_fret", 18) or 18)
     offset = source_time_offset(manifest)
+
+    # Reuse persisted 3-point calibration from manifest.json when CLI flags are omitted
+    if nut_xy_ov is None and saved_cal.get("nut_xy"):
+        nut_xy_ov = (float(saved_cal["nut_xy"][0]), float(saved_cal["nut_xy"][1]))
+    if ref_xy_ov is None and saved_cal.get("ref_xy"):
+        ref_xy_ov = (float(saved_cal["ref_xy"][0]), float(saved_cal["ref_xy"][1]))
+    if anchor_xy_ov is None and saved_cal.get("anchor_xy"):
+        anchor_xy_ov = (float(saved_cal["anchor_xy"][0]), float(saved_cal["anchor_xy"][1]))
+    eff_anchor_fret = args.anchor_fret if args.anchor_fret is not None else saved_cal.get("anchor_fret")
+    eff_ref_fret = float(args.ref_fret) if args.ref_fret != 12.0 else float(saved_cal.get("ref_fret") or 12.0)
 
     try:
         report = track_video(
@@ -570,10 +697,10 @@ def main() -> int:
             nut_xy_override=nut_xy_ov,
             ref_xy_override=ref_xy_ov,
             anchor_xy=anchor_xy_ov,
-            anchor_fret=args.anchor_fret,
+            anchor_fret=eff_anchor_fret,
             capo=capo,
             max_fret=max_fret,
-            ref_fret=args.ref_fret,
+            ref_fret=eff_ref_fret,
             nut_side=args.nut_side,
             left_handed=args.left_handed,
             time_offset_sec=offset,
@@ -587,7 +714,24 @@ def main() -> int:
     track_path = out_dir / "video_hand_track.json"
     track_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
+    # Render calibration sanity-check overlay onto frames/neck_calibration.jpg
+    cal = report["calibration"]
+    overlay_path = bundle / "frames" / "neck_calibration.jpg"
+    overlay_ok = render_calibration_overlay(
+        video,
+        overlay_path,
+        nut_xy=(float(cal["nut_xy"][0]), float(cal["nut_xy"][1])),
+        ref_xy=(float(cal["ref_xy"][0]), float(cal["ref_xy"][1])),
+        ref_fret=float(cal["ref_fret"]),
+        capo=capo,
+        anchor_u=cal.get("anchor_u"),
+        anchor_fret=cal.get("anchor_fret"),
+    )
+
     vp["auto_track_file"] = str(track_path.relative_to(bundle))
+    vp["calibration"] = cal
+    if overlay_ok:
+        vp["calibration_overlay"] = str(overlay_path.relative_to(bundle))
     vp["auto_style_suggestion"] = report["picking"]["style_suggestion"]
     vp["auto_observations_count"] = len(report["auto_observations"])
     wrote_obs = False
@@ -596,13 +740,22 @@ def main() -> int:
         wrote_obs = True
     save_manifest(bundle, manifest)
 
+    cal_warning = None
+    if not cal.get("used_projective_anchor"):
+        cal_warning = (
+            "No 3rd projective anchor (--anchor-xy/--anchor-fret) set: inspect frames/neck_calibration.jpg "
+            "to verify fret ticks align with the real fret wires before trusting auto-observations."
+        )
+
     summary = {
         "status": "ok",
         "track_file": str(track_path),
+        "calibration_overlay": str(overlay_path) if overlay_ok else None,
+        "calibration_warning": cal_warning,
         "sampled_frames": report["sampled_frames"],
         "fretting_frames_detected": report["fretting_frames_detected"],
         "picking_frames_detected": report["picking_frames_detected"],
-        "calibration": report["calibration"],
+        "calibration": cal,
         "style_suggestion": report["picking"]["style_suggestion"],
         "visual_strokes": len(report["picking"]["strokes"]),
         "auto_observations": len(report["auto_observations"]),

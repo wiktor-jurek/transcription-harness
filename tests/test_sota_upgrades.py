@@ -17,6 +17,7 @@ from video_tracker import (
     classify_picking_style,
     extract_segment_observations,
     fret_position_ratio,
+    fret_to_neck_u,
     neck_u_to_fret,
     project_point_onto_neck,
     smooth_fret_trajectory,
@@ -179,6 +180,11 @@ def test_video_tracker_fretboard_geometry_and_picking_style():
     # the projective map must invert u=0.36 back to fret 0 (relative to capo 2) and u=1.0 to fret 10.
     assert abs(neck_u_to_fret(0.36, ref_fret=12.0, capo=2, anchor_u=0.36, anchor_fret=2.0) - 0.0) < 0.05
     assert abs(neck_u_to_fret(1.0, ref_fret=12.0, capo=2, anchor_u=0.36, anchor_fret=2.0) - 10.0) < 0.05
+    # Exact inverse fret_to_neck_u roundtrip under projective homography
+    for abs_f in (0, 2, 5, 7, 9, 12):
+        u_inv = fret_to_neck_u(abs_f, ref_fret=12.0, anchor_u=0.36, anchor_fret=2.0)
+        f_back = neck_u_to_fret(u_inv, ref_fret=12.0, capo=0, anchor_u=0.36, anchor_fret=2.0)
+        assert abs(f_back - abs_f) < 0.02
 
     # Projection onto horizontal neck (100, 200) -> (500, 200)
     u, v = project_point_onto_neck(300.0, 240.0, (100.0, 200.0), (500.0, 200.0))

@@ -811,7 +811,33 @@ def _audit_video_positions(data: dict[str, Any], manifest: dict[str, Any]) -> li
             )
         ]
     out: list[dict[str, Any]] = []
-    for c in compare_observations(data, observations):
+    comparisons = compare_observations(data, observations)
+    auto_only = all(o.get("source") == "mediapipe_video_tracker" for o in observations)
+    cal = vp.get("calibration") or {}
+    if auto_only and not cal.get("used_projective_anchor") and len(comparisons) >= 4:
+        signed_diffs = [int(c["index_fret"]) - int(c["tab_index_fret"]) for c in comparisons]
+        med_bias = float(statistics.median(signed_diffs))
+        if abs(med_bias) >= 2.0:
+            out.append(
+                _finding(
+                    category="playability_idiom",
+                    code="video_calibration_bias",
+                    severity="medium",
+                    measure=None,
+                    slot=None,
+                    summary=(
+                        f"Auto-tracked video frets show a systematic {med_bias:+.1f}-fret offset vs. TAB "
+                        "without a 3rd projective anchor (likely neck tilt or wide-angle perspective distortion)."
+                    ),
+                    suggested_action=(
+                        "Inspect frames/neck_calibration.jpg and re-run video_tracker.py with 3-point calibration "
+                        "(--nut-xy, --ref-xy, --anchor-xy, --anchor-fret --write-observations --force)."
+                    ),
+                    penalty=2.0,
+                    details={"median_signed_bias": round(med_bias, 2), "compared": len(comparisons)},
+                )
+            )
+    for c in comparisons:
         if c["status"] == "match":
             continue
         major = c["status"] == "major_mismatch"

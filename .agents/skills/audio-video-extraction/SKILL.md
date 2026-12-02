@@ -21,13 +21,15 @@ tools/.venv/bin/python tools/extract_audio.py transcriptions/<slug> --no-stems
 
 Generated stem paths (`audio/stems/...`, including `no_vocals.wav` for both Demucs and BS-RoFormer) are saved automatically into `manifest.json`. Prefer `--separator roformer` (BS-RoFormer, `--extra roformer`) for vocal+guitar mixes and `--model htdemucs_6s` for full-band mixes with dedicated guitar/piano stems. Skip separation on solo recordings to preserve transients, breath/bow detail, and harmonics.
 
-## 2. Annotated Video Contact Sheet (When Video Is Present)
+## 2. Annotated Video Contact Sheet & Dense Hand Tracking (When Video Is Present)
 
 ```bash
 tools/.venv/bin/python tools/extract_frames.py transcriptions/<slug> --interval 3.0 --contact-sheet
 ```
 
 Inspect `transcriptions/<slug>/frames/contact_sheet.jpg` (420px tiles with burned-in timestamps) to confirm physical context (instrument type, capo fret, hand/sticking technique, register/neck zone).
+
+For fretted instruments with video, run `tools/video_tracker.py` with **3-point projective calibration** (`--nut-xy`, `--anchor-xy`/`--anchor-fret` at the capo or 5th/7th dot, and `--ref-xy`/`--ref-fret 12`), **inspect `frames/neck_calibration.jpg`** to confirm the drawn fret ticks align with the real fret wires, and only then pass `--write-observations` so uncalibrated wide-angle perspective bias never shifts TAB positions high.
 
 ## 3. Pluggable Extraction (`extract_notes.py` + `tools/backends.py`)
 

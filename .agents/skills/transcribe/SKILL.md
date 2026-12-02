@@ -38,12 +38,13 @@ Check if `tools/.venv/bin/python` exists:
    ```
    Inspect `extracted/score_view.txt` and `extracted/analysis.json`. Fix upstream blockers *now* (does not consume polish passes): meter/tuning/key mismatches, multi-take pause gaps, pickup offset, `partial_source_coverage`, `section_collapse`, or `strum_shatter` (plan `--style strum` or `--subdivision 8`). Update `manifest.json` + `intake.md` with verified truth.
 5. **Stage 2.6 - Video Fretboard Position Check (fretted layouts with video; before engraving & patching):** pitch alone can't tell which string a note is on, so lock hand positions *before* building or patching:
-   ```bash
-   tools/.venv/bin/python tools/position_check.py transcriptions/<slug> plan --neck-bbox x0,y0,x1,y1   # bbox once, from frames/contact_sheet.jpg (include the nut + ~12 frets)
-   ```
-   - Open `inspect/positions/contact_sheet.jpg` (and the full-size `CPxx.jpg` crops) and, **without looking at `tab_claim`**, read the fret under the index finger (the fretting finger nearest the nut). Count frets from the 3/5/7/9 dots and the 12th-fret double dot, then record each one:
-     `position_check.py <bundle> record --id CPxx --index-fret N --confidence high|medium|low` (or `--unclear` for motion blur).
-   - Run `position_check.py <bundle> report`. On mismatches, re-run **`tools/extract_notes.py transcriptions/<slug> --refret-only`** (applies observations as fret priors in `<1s` without re-extracting audio; pitches never change), then `plan` again: it only adds new checkpoints where the TAB moved. Repeat until `report` shows no mismatches and `plan` adds no or few checkpoints (usually 2–4 rounds).
+   - **Preferred (Dense MediaPipe 3-point projective tracking):** From `frames/contact_sheet.jpg` (or a single preview frame), read **3 collinear pixel points** along the neck centerline: `nut`, a mid-neck anchor (`capo` or `5th`/`7th` fret dot), and `12th fret`:
+     ```bash
+     tools/.venv/bin/python tools/video_tracker.py transcriptions/<slug> \
+       --nut-xy x0,y0 --anchor-xy x1,y1 --anchor-fret F --ref-xy x2,y2 --ref-fret 12
+     ```
+     **Always inspect `frames/neck_calibration.jpg` first** to verify that the drawn fret ticks sit directly on the real fret wires (cancelling neck tilt and wide-angle lens foreshortening). Once aligned, re-run with `--write-observations --force` (persists 3-point calibration to `manifest.json`) and run `tools/extract_notes.py transcriptions/<slug> --refret-only` (`<1s`).
+   - **Manual checkpoint fallback / spot-check:** When hand occlusion or camera motion prevents clean tracking, run `tools/position_check.py transcriptions/<slug> plan`, read `inspect/positions/contact_sheet.jpg` blind without looking at `tab_claim`, record via `record --id CPxx --index-fret N --confidence high|medium|low`, check `report`, and re-run `extract_notes.py --refret-only`.
 
 ## Stage 3 - Build, Verify & Closed-Loop Refine (`musescore-engraving`)
 
