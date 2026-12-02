@@ -49,13 +49,34 @@ def neck_u_to_fret(
     ref_fret: float = 12.0,
     capo: int = 0,
     max_fret: int = 18,
+    anchor_u: float | None = None,
+    anchor_fret: float | None = None,
 ) -> float:
     """Map normalized position ``u in [0, 1]`` along the calibrated neck span (nut -> ref_fret)
     to a continuous fret number relative to the capo.
+
+    When ``anchor_u`` and ``anchor_fret`` are provided (e.g. the capo or 5th/7th fret marker dot),
+    applies an exact 1D projective homography ``s(u) = s_ref * (1 + c) * u / (1 + c * u)`` to
+    eliminate perspective foreshortening from close-up wide-angle camera lenses.
     """
     u_clamped = float(np.clip(u, 0.0, 1.35))
-    scale_span = fret_position_ratio(ref_fret)
-    frac = min(0.95, max(0.0, u_clamped * scale_span))
+    s_ref = fret_position_ratio(ref_fret)
+    if (
+        anchor_u is not None
+        and anchor_fret is not None
+        and 0.02 < float(anchor_u) < 0.98
+        and 0.0 < float(anchor_fret) < float(ref_fret)
+    ):
+        u1 = float(anchor_u)
+        s1 = fret_position_ratio(anchor_fret)
+        denom = u1 * (s1 - s_ref)
+        c = (s_ref * u1 - s1) / denom if abs(denom) > 1e-6 else 0.0
+        # Guard against pole inside [0, 1.35]
+        c = float(np.clip(c, -0.72, 3.0))
+        frac = (s_ref * (1.0 + c) * u_clamped) / max(1e-6, 1.0 + c * u_clamped)
+    else:
+        frac = u_clamped * s_ref
+    frac = min(0.95, max(0.0, frac))
     abs_fret = -12.0 * math.log2(max(1e-6, 1.0 - frac))
     rel_fret = max(0.0, abs_fret - float(capo))
     return float(min(float(max_fret), rel_fret))
@@ -286,6 +307,10 @@ def track_video(
     *,
     fps: float = 10.0,
     bbox: list[int] | None = None,
+    nut_xy_override: tuple[float, float] | None = None,
+    ref_xy_override: tuple[float, float] | None = None,
+    anchor_xy: tuple[float, float] | None = None,
+    anchor_fret: float | None = None,
     capo: int = 0,
     max_fret: int = 18,
     ref_fret: float = 12.0,
@@ -415,10 +440,18 @@ def track_video(
 
     cap.release()
 
-    nut_xy, ref_xy, resolved_side = _calibrate_neck_endpoints(
-        bbox, fretting_pts, picking_pts, frame_w, frame_h, nut_side=nut_side
-    )
+    if nut_xy_override is not None and ref_xy_override is not None:
+        nut_xy = (float(nut_xy_override[0]), float(nut_xy_override[1]))
+        ref_xy = (float(ref_xy_override[0]), float(ref_xy_override[1]))
+        resolved_side = "left" if nut_xy[0] <= ref_xy[0] else "right"
+    else:
+        nut_xy, ref_xy, resolved_side = _calibrate_neck_endpoints(
+            bbox, fretting_pts, picking_pts, frame_w, frame_h, nut_side=nut_side
+        )
     neck_len_px = math.hypot(ref_xy[0] - nut_xy[0], ref_xy[1] - nut_xy[1])
+    anchor_u: float | None = None
+    if anchor_xy is not None and anchor_fret is not None:
+        anchor_u, _ = project_point_onto_neck(anchor_xy[0], anchor_xy[1], nut_xy, ref_xy)
 
     per_frame: list[dict[str, Any]] = []
     pick_perp_series: list[tuple[float, float]] = []
@@ -428,8 +461,22 @@ def track_video(
         fret_raw = None
         u_val = None
         if fh is not None:
-            u_val, _ = project_point_onto_neck(fh["index_tip"][0], fh["index_tip"][1], nut_xy, ref_xy)
-            fret_raw = round(neck_u_to_fret(u_val, ref_fret=ref_fret, capo=capo, max_fret=max_fret), 2)
+            # Project both index tip (8) and index MCP (5); use the point closer to the nut when
+            # fingers angle toward the body so hand position is not biased high.
+            u_tip, _ = project_point_onto_neck(fh["index_tip"][0], fh["index_tip"][1], nut_xy, ref_xy)
+            u_mcp, _ = project_point_onto_neck(fh["index_mcp"][0], fh["index_mcp"][1], nut_xy, ref_xy)
+            u_val = min(u_tip, u_mcp) if abs(u_tip - u_mcp) <= 0.14 else u_tip
+            fret_raw = round(
+                neck_u_to_fret(
+                    u_val,
+                    ref_fret=ref_fret,
+                    capo=capo,
+                    max_fret=max_fret,
+                    anchor_u=anchor_u,
+                    anchor_fret=anchor_fret,
+                ),
+                2,
+            )
         if ph is not None:
             _, v_perp = project_point_onto_neck(ph["wrist"][0], ph["wrist"][1], nut_xy, ref_xy)
             pick_perp_series.append((float(s["time_sec"]), v_perp))
@@ -474,6 +521,10 @@ def main() -> int:
     parser.add_argument("bundle", help="Path to transcriptions/<slug>")
     parser.add_argument("--fps", type=float, default=10.0, help="Sampling rate in frames/sec (default: 10.0)")
     parser.add_argument("--ref-fret", type=float, default=12.0, help="Fret number at the far end of neck_bbox (default: 12)")
+    parser.add_argument("--nut-xy", default="", help="Exact nut pixel coordinates x,y (for angled necks)")
+    parser.add_argument("--ref-xy", default="", help="Exact ref-fret pixel coordinates x,y (for angled necks)")
+    parser.add_argument("--anchor-xy", default="", help="Optional 3rd collinear pixel point x,y (e.g. capo or 5th/7th dot) for 1D projective perspective correction")
+    parser.add_argument("--anchor-fret", type=float, default=None, help="Absolute fret number at --anchor-xy (e.g. 2 for capo 2)")
     parser.add_argument("--nut-side", choices=["auto", "left", "right"], default="auto", help="Which side of the neck is the nut")
     parser.add_argument("--left-handed", action="store_true", help="Player frets with right hand and picks with left hand")
     parser.add_argument(
@@ -481,13 +532,25 @@ def main() -> int:
         action="store_true",
         help="Write auto-tracked position segments into manifest.json video_positions.observations (when no manual observations exist)",
     )
+    parser.add_argument("--force", action="store_true", help="Overwrite existing observations when --write-observations is set")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON summary")
     args = parser.parse_args()
+
+    def _parse_xy(val: str) -> tuple[float, float] | None:
+        if not val.strip():
+            return None
+        parts = [float(x.strip()) for x in val.split(",")]
+        if len(parts) != 2:
+            raise ValueError(f"Expected x,y coordinates, got {val!r}")
+        return (parts[0], parts[1])
 
     bundle = Path(args.bundle).resolve()
     try:
         manifest = load_manifest(bundle)
         video = find_video(bundle, manifest)
+        nut_xy_ov = _parse_xy(args.nut_xy)
+        ref_xy_ov = _parse_xy(args.ref_xy)
+        anchor_xy_ov = _parse_xy(args.anchor_xy)
     except Exception as exc:
         emit_error(str(exc), as_json=args.json)
         return 1
@@ -504,6 +567,10 @@ def main() -> int:
             video,
             fps=args.fps,
             bbox=bbox,
+            nut_xy_override=nut_xy_ov,
+            ref_xy_override=ref_xy_ov,
+            anchor_xy=anchor_xy_ov,
+            anchor_fret=args.anchor_fret,
             capo=capo,
             max_fret=max_fret,
             ref_fret=args.ref_fret,
@@ -524,7 +591,7 @@ def main() -> int:
     vp["auto_style_suggestion"] = report["picking"]["style_suggestion"]
     vp["auto_observations_count"] = len(report["auto_observations"])
     wrote_obs = False
-    if args.write_observations and report["auto_observations"] and not vp.get("observations"):
+    if args.write_observations and report["auto_observations"] and (args.force or not vp.get("observations")):
         vp["observations"] = report["auto_observations"]
         wrote_obs = True
     save_manifest(bundle, manifest)

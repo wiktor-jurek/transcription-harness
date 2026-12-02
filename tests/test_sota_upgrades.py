@@ -175,6 +175,11 @@ def test_video_tracker_fretboard_geometry_and_picking_style():
     u7 = fret_position_ratio(7) / fret_position_ratio(12)
     assert abs(neck_u_to_fret(u7, ref_fret=12.0, capo=2) - 5.0) < 0.05
 
+    # 1D projective perspective correction: wide-angle lens places capo 2 at u=0.36 instead of 0.218;
+    # the projective map must invert u=0.36 back to fret 0 (relative to capo 2) and u=1.0 to fret 10.
+    assert abs(neck_u_to_fret(0.36, ref_fret=12.0, capo=2, anchor_u=0.36, anchor_fret=2.0) - 0.0) < 0.05
+    assert abs(neck_u_to_fret(1.0, ref_fret=12.0, capo=2, anchor_u=0.36, anchor_fret=2.0) - 10.0) < 0.05
+
     # Projection onto horizontal neck (100, 200) -> (500, 200)
     u, v = project_point_onto_neck(300.0, 240.0, (100.0, 200.0), (500.0, 200.0))
     assert abs(u - 0.5) < 1e-6
