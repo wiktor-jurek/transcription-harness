@@ -48,6 +48,25 @@ KEY_FIFTHS: dict[str, int] = {
     "Cb": -7, "Abm": -7,
 }
 
+# Church modes: fifths offset from the tonic's major key signature (E dorian = E major (4) - 2 = D's 2 sharps).
+MODE_FIFTHS_OFFSET: dict[str, int] = {
+    "lydian": 1, "major": 0, "mixolydian": -1, "dorian": -2, "minor": -3, "phrygian": -4, "locrian": -5,
+}
+MODE_ABBR: dict[str, str] = {"dorian": "dor", "mixolydian": "mix", "phrygian": "phr", "lydian": "lyd", "locrian": "loc"}
+_MODE_ALIASES: dict[str, str] = {
+    "": "major", "maj": "major", "major": "major", "ion": "major", "ionian": "major",
+    "m": "minor", "min": "minor", "minor": "minor", "aeo": "minor", "aeolian": "minor",
+    "dor": "dorian", "dorian": "dorian", "mix": "mixolydian", "mixolydian": "mixolydian",
+    "phr": "phrygian", "phrygian": "phrygian", "lyd": "lydian", "lydian": "lydian", "loc": "locrian", "locrian": "locrian",
+}
+_LETTER_FIFTHS: dict[str, int] = {"F": -1, "C": 0, "G": 1, "D": 2, "A": 3, "E": 4, "B": 5}
+
+
+def _tonic_major_fifths(tonic: str) -> int:
+    """Fifths of the major key on a spelled tonic (F# -> 6, Bb -> -2), outside -7..7 allowed."""
+    return _LETTER_FIFTHS[tonic[0]] + 7 * (tonic.count("#") - tonic.count("b"))
+
+
 # Canonical named tunings: string N (lowest) -> string 1 (highest), un-capoed pitches
 # Stored as (step, alter, octave) so both MusicXML <staff-tuning> and MIDI stay 100% in sync.
 TUNING_SPECS: dict[str, list[tuple[str, int, int]]] = {
@@ -283,17 +302,25 @@ def resolve_tuning(tuning_str: str) -> tuple[str, list[tuple[str, int, int]], li
 
 
 def normalize_key_name(key_str: str) -> str:
-    """Normalize key inputs like 'F# minor', 'f#m', 'E major', 'Bb' into canonical KEY_FIFTHS keys."""
+    """Normalize key inputs ('F# minor', 'f#m', 'E major', 'Bb', 'E dorian', 'Amix') to canonical names.
+
+    Major/minor keys map to KEY_FIFTHS names ('D', 'Em'); church modes to tonic + abbreviation ('Edor', 'Amix').
+    Ionian/aeolian are spelled as major/minor.
+    """
     if not key_str:
         return "C"
     s = key_str.strip().replace("♯", "#").replace("♭", "b")
-    m = re.match(r"^([A-Ga-g])([#b]?)\s*(m|min|minor|maj|major)?$", s, re.IGNORECASE)
-    if not m:
+    m = re.match(r"^([A-Ga-g])([#b]?)\s*([A-Za-z]*)$", s)
+    qual = (m.group(3) or "").lower() if m else ""
+    if not m or qual not in _MODE_ALIASES:
         raise ValueError(f"Unrecognized key signature: {key_str!r}")
     tonic = m.group(1).upper() + (m.group(2) or "")
-    qual = (m.group(3) or "").lower()
-    is_minor = qual in ("m", "min", "minor")
-    cand = f"{tonic}m" if is_minor else tonic
+    mode = _MODE_ALIASES[qual]
+    if mode in MODE_ABBR:
+        if abs(_tonic_major_fifths(tonic) + MODE_FIFTHS_OFFSET[mode]) > 7:
+            raise ValueError(f"Unsupported key signature: {key_str!r} (needs more than 7 accidentals)")
+        return f"{tonic}{MODE_ABBR[mode]}"
+    cand = f"{tonic}m" if mode == "minor" else tonic
     if cand in KEY_FIFTHS:
         return cand
     # Enharmonic fallback (e.g., Gb minor -> F#m, D# major -> Eb)
@@ -306,25 +333,33 @@ def normalize_key_name(key_str: str) -> str:
     raise ValueError(f"Unsupported key signature: {key_str!r} (parsed {cand!r})")
 
 
+def _split_mode(canon: str) -> tuple[str, str]:
+    """('Edor' -> ('E', 'dorian'), 'Em' -> ('E', 'minor'), 'D' -> ('D', 'major'))."""
+    for mode, abbr in MODE_ABBR.items():
+        if canon.endswith(abbr) and len(canon) > len(abbr):
+            return canon[: -len(abbr)], mode
+    if canon.endswith("m"):
+        return canon[:-1], "minor"
+    return canon, "major"
+
+
 def key_to_fifths_and_mode(key_str: str) -> tuple[str, int, str, bool]:
-    """Return (canonical_key, fifths, mode, use_flats)."""
+    """Return (canonical_key, fifths, mode, use_flats); mode is a MusicXML <mode> value."""
     canon = normalize_key_name(key_str)
-    fifths = KEY_FIFTHS[canon]
-    mode = "minor" if canon.endswith("m") else "major"
-    use_flats = fifths < 0
-    return canon, fifths, mode, use_flats
+    tonic, mode = _split_mode(canon)
+    fifths = KEY_FIFTHS[canon] if canon in KEY_FIFTHS else _tonic_major_fifths(tonic) + MODE_FIFTHS_OFFSET[mode]
+    return canon, fifths, mode, fifths < 0
+
+
+def signature_pitch_classes(fifths: int) -> set[int]:
+    """The 7 pitch classes a key signature leaves natural-or-altered (0 = C natural .. -1 = F major)."""
+    return {(7 * k) % 12 for k in range(fifths - 1, fifths + 6)}
 
 
 def diatonic_pitch_classes(key_str: str) -> set[int]:
-    """Return the 7 diatonic pitch classes (0=C .. 11=B) for a major or natural minor key."""
-    canon, _fifths, mode, _use_flats = key_to_fifths_and_mode(key_str)
-    tonic_str = canon[:-1] if mode == "minor" else canon
-    if tonic_str in NOTE_NAMES_SHARP:
-        root = NOTE_NAMES_SHARP.index(tonic_str)
-    else:
-        root = NOTE_NAMES_FLAT.index(tonic_str)
-    intervals = (0, 2, 3, 5, 7, 8, 10) if mode == "minor" else (0, 2, 4, 5, 7, 9, 11)
-    return {(root + iv) % 12 for iv in intervals}
+    """Return the 7 diatonic pitch classes (0=C .. 11=B) of a major, natural minor or modal key."""
+    _canon, fifths, _mode, _use_flats = key_to_fifths_and_mode(key_str)
+    return signature_pitch_classes(fifths)
 
 
 def _pearson(xs: list[float], ys: list[float]) -> float:
@@ -339,11 +374,45 @@ def _pearson(xs: list[float], ys: list[float]) -> float:
     return num / (den_x * den_y)
 
 
+def _modal_profile(mode: str) -> list[float]:
+    """Krumhansl-Kessler tonal hierarchy adapted to a church mode by swapping the altered degree."""
+    if mode in ("major", "mixolydian", "lydian"):
+        prof = list(KS_MAJOR_PROFILE)
+        if mode == "mixolydian":
+            prof[10], prof[11] = prof[11], prof[10]
+        elif mode == "lydian":
+            prof[5], prof[6] = prof[6], prof[5]
+        return prof
+    prof = list(KS_MINOR_PROFILE)
+    if mode == "dorian":
+        prof[8], prof[9] = prof[9], prof[8]
+    elif mode == "phrygian":
+        prof[1], prof[2] = prof[2], prof[1]
+    return prof
+
+
+# Modes considered when choosing a tonic inside a signature (common practice + folk/trad modes).
+CANDIDATE_MODES: tuple[str, ...] = ("major", "minor", "dorian", "mixolydian")
+# A signature leaving at most this many more notes outside its scale than the best one is still a contender
+# (passing notes, stem bleed, a blue note); the tonic correlation then decides between them.
+SIGNATURE_SLACK_NOTES = 3.0
+SIGNATURE_SLACK_FRACTION = 0.02
+# How much a dorian/mixolydian tonic must out-correlate the major/minor reading to be named.
+MODAL_NAME_MARGIN = 0.25
+
+
 def estimate_key_candidates(
     pitch_class_counts: Mapping[str, float] | Iterable[tuple[str, float]] | list[float],
     top_k: int = 5,
 ) -> list[dict[str, object]]:
-    """Estimate top major/minor key candidates using Krumhansl-Schmuckler correlation."""
+    """Estimate key candidates: the key signature first, then the tonic/mode inside it.
+
+    1. Signature: the one whose 7 pitch classes cover the most note weight (accidentals are rare, so this
+       is a far more reliable cue than a tonal profile; it is what puts E dorian on D's two sharps).
+    2. Tonic: Krumhansl-Kessler correlation against major, natural minor, dorian and mixolydian profiles,
+       restricted to contender signatures. Major/minor names win ties so ordinary keys keep their names.
+    Remaining keys follow, ranked by correlation, so callers still see alternatives.
+    """
     vec = [0.0] * 12
     if isinstance(pitch_class_counts, list) and len(pitch_class_counts) == 12 and all(isinstance(v, (int, float)) for v in pitch_class_counts):
         vec = [float(v) for v in pitch_class_counts]
@@ -358,22 +427,58 @@ def estimate_key_candidates(
             elif s in NOTE_NAMES_FLAT:
                 vec[NOTE_NAMES_FLAT.index(s)] += float(count)
 
-    if sum(vec) <= 0:
+    total = sum(vec)
+    if total <= 0:
         return []
 
-    # Preferred tonic names per pitch class for major and minor keys
-    major_names = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
-    minor_names = ["Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm"]
+    coverage = {f: sum(vec[pc] for pc in signature_pitch_classes(f)) / total for f in range(-6, 7)}
+    best_cov = max(coverage.values())
+    slack = max(SIGNATURE_SLACK_NOTES / total, SIGNATURE_SLACK_FRACTION)
+    contenders = {f for f, c in coverage.items() if c >= best_cov - slack}
 
     scored: list[dict[str, object]] = []
-    for root in range(12):
-        rotated = [vec[(root + i) % 12] for i in range(12)]
-        r_maj = _pearson(rotated, KS_MAJOR_PROFILE)
-        r_min = _pearson(rotated, KS_MINOR_PROFILE)
-        scored.append({"key": major_names[root], "mode": "major", "correlation": round(r_maj, 4)})
-        scored.append({"key": minor_names[root], "mode": "minor", "correlation": round(r_min, 4)})
+    for fifths in range(-6, 7):
+        sig_pcs = signature_pitch_classes(fifths)
+        major_root = (7 * fifths) % 12
+        for mode in CANDIDATE_MODES:
+            root = (major_root - 7 * MODE_FIFTHS_OFFSET[mode]) % 12
+            if root not in sig_pcs:
+                continue
+            rotated = [vec[(root + i) % 12] for i in range(12)]
+            corr = _pearson(rotated, _modal_profile(mode))
+            names = NOTE_NAMES_FLAT if fifths < 0 else NOTE_NAMES_SHARP
+            tonic = names[root]
+            if fifths == -6 and tonic == "B":
+                tonic = "Cb"
+            name = tonic if mode == "major" else (f"{tonic}m" if mode == "minor" else f"{tonic}{MODE_ABBR[mode]}")
+            try:
+                canon = normalize_key_name(name)
+            except ValueError:
+                continue
+            scored.append({
+                "key": canon,
+                "mode": mode,
+                "fifths": fifths,
+                "correlation": round(corr, 4),
+                "coverage": round(coverage[fifths], 4),
+                "contender": fifths in contenders,
+            })
 
-    scored.sort(key=lambda item: float(item["correlation"]), reverse=True)
+    # Between contender signatures, the major/minor reading decides (classic Krumhansl-Schmuckler). A modal
+    # name replaces it only with clearly stronger tonal evidence for that tonic in the same signature: pitch
+    # counts alone often favour the fifth or the relative key, and a wrong mode label misleads more than a
+    # plain major/minor name on the right signature.
+    def rank(item: dict[str, object]) -> tuple[bool, bool, float]:
+        return (bool(item["contender"]), item["mode"] in ("major", "minor"), float(item["correlation"]))
+
+    scored.sort(key=rank, reverse=True)
+    best = scored[0]
+    modal = [c for c in scored if c["fifths"] == best["fifths"] and c["mode"] not in ("major", "minor")]
+    if modal:
+        top_modal = max(modal, key=lambda c: float(c["correlation"]))
+        if float(top_modal["correlation"]) - float(best["correlation"]) >= MODAL_NAME_MARGIN:
+            scored.remove(top_modal)
+            scored.insert(0, top_modal)
     return scored[:top_k]
 
 

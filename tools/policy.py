@@ -31,6 +31,8 @@ TOP_ACTIONS = 5
 """Maximum prioritized actions surfaced per review pass."""
 
 MIN_ONSET_SIMILARITY = 0.50
+MAX_GRID_ONSET_COLLISIONS = 0.25
+"""Melody onsets sharing a grid slot above this fraction: the grid is a metrical level too slow."""
 """Below this mean onset similarity, groove/grid is out of phase: blocks delivery (see onset_gap_is_timbre)."""
 
 GRID_FIT_SLOT_TOL = 0.25
@@ -309,6 +311,9 @@ REMEDIATION: dict[str, list[str]] = {
         "th extract {rel} --feel rubato",
         "th extract {rel} --no-local-grid",
     ],
+    "grid_too_coarse": [
+        "th extract {rel} --subdivision 16",
+    ],
     "verification_missing": ["th render {rel}", "th verify {rel}"],
     "audio_evidence_missing": ["th render {rel}", "th verify {rel}"],
     "unconfirmed_meter_mismatch": [
@@ -329,6 +334,7 @@ REMEDIATION_PRIORITY = [
     "ambiguous_meter",
     "unconfirmed_tuning_mismatch",
     "partial_source_coverage",
+    "grid_too_coarse",
     "strum_shatter",
     "unreadable_rhythm_clutter",
     "section_collapse",

@@ -239,3 +239,19 @@ def test_refine_keeps_the_patch_fill_in_once_automatic_steps_ran(tmp_path) -> No
     kept = cli._result(tmp_path, "refine_needed", patch, [], alternatives=[review], fill_in_is_next=True)
     assert "try-patch" in kept["next_command"] and kept["next_command_needs_input"]
     assert "fill_in_is_next" not in kept
+
+
+def test_bar_level_block_moves_to_a_patch_then_to_the_user(tmp_path) -> None:
+    import json as _json
+
+    b = tmp_path / "x"
+    b.mkdir()
+    log = b / "run_log.jsonl"
+    log.write_text(_json.dumps({"cmd": "review", "args": [str(b)], "returncode": 0}) + "\n")
+    first = cli._bar_level_judgment(b, "transcriptions/x")
+    assert "try-patch" in first["next_command"] and first["fill_in_is_next"] and not first.get("needs_user")
+    assert not any("--json --full" in first["next_command"] for _ in [0])  # reading findings is never the step
+    with log.open("a") as fh:
+        fh.write(_json.dumps({"cmd": "patch", "args": [str(b), "try-patch"], "returncode": 0}) + "\n")
+    after = cli._bar_level_judgment(b, "transcriptions/x")
+    assert after["needs_user"] is True and "caveats" in after["user_prompt"]

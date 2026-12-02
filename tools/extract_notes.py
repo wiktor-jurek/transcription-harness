@@ -1940,6 +1940,105 @@ def suggest_meter_from_pulse(
     }
 
 
+# Beat-division evidence (simple /4 vs compound /8), independent of the beat tracker's metrical level.
+BEAT_DIVISION_TERNARY_MIN = 0.15   # ACF(3,6 tatums) - ACF(2,4 tatums) at or above: groups of three
+BEAT_DIVISION_BINARY_MAX = -0.15   # at or below: groups of two
+COMPOUND_BAR_MARGIN = 0.05         # 9/8 or 12/8 must beat 6/8's bar periodicity by this much
+
+
+def ioi_tatum(starts: list[float], lo: float = 0.07, hi: float = 0.6) -> float | None:
+    """Most common inter-onset interval (log-density mode): the running-note value of a melody."""
+    s = np.sort(np.asarray(starts, dtype=float))
+    if s.size < 21:
+        return None
+    ioi = np.diff(s)
+    ioi = ioi[(ioi > lo) & (ioi < hi)]
+    if ioi.size < 20:
+        return None
+    grid = np.arange(lo, hi, 0.002)
+    lg = np.log(ioi)
+    dens = np.exp(-0.5 * ((lg[None, :] - np.log(grid)[:, None]) / 0.06) ** 2).sum(axis=1)
+    return float(grid[int(np.argmax(dens))])
+
+
+def classify_beat_division(ac: np.ndarray, frame_sec: float, tatum_sec: float) -> dict[str, Any] | None:
+    """Groups of two or three tatums, from onset-envelope autocorrelation at tatum multiples.
+
+    Jigs and slip jigs (and any 6/8, 9/8, 12/8) recur every 3 and 6 running notes; reels, hornpipes and
+    simple-meter music every 2 and 4. Unlike the beat-tracker pulse this doesn't depend on which metrical
+    level the tracker locked onto (one beat per bar in fast jigs, the eighth in slip jigs).
+    """
+    def at(k: float) -> float | None:
+        i = int(round(k * tatum_sec / frame_sec))
+        return float(ac[max(0, i - 2): i + 3].max()) if 0 < i and i + 3 < len(ac) else None
+
+    vals = {k: at(k) for k in (2, 3, 4, 6, 9, 12)}
+    if any(vals[k] is None for k in (2, 3, 4, 6)):
+        return None
+    score = (vals[3] + vals[6]) / 2.0 - (vals[2] + vals[4]) / 2.0
+    division = "ternary" if score >= BEAT_DIVISION_TERNARY_MIN else ("binary" if score <= BEAT_DIVISION_BINARY_MAX else "ambiguous")
+    meter = None
+    if division == "ternary":
+        bars = {6: vals[6], 9: vals[9], 12: vals[12]}
+        meter = "6/8"
+        for k in (9, 12):
+            if bars[k] is not None and bars[k] - max(v for kk, v in bars.items() if kk != k and v is not None) >= COMPOUND_BAR_MARGIN:
+                meter = f"{k}/8"
+    return {
+        "tatum_sec": round(tatum_sec, 4),
+        "ternary_score": round(score, 3),
+        "division": division,
+        "meter": meter,
+        "acf": {str(k): (round(v, 3) if v is not None else None) for k, v in vals.items()},
+    }
+
+
+def estimate_beat_division(notes: list[dict[str, Any]], audio_path: Path) -> dict[str, Any] | None:
+    """Beat division from the melody's running-note tatum and the onset envelope of `audio_path` (the full mix
+    when there is one: an accompaniment marks the beat groups more clearly than an isolated melody)."""
+    starts = sorted(float(n["start"]) for n in notes if float(n.get("amplitude", 0.5)) >= 0.3)
+    clustered: list[float] = []
+    for t in starts:
+        if not clustered or t - clustered[-1] > 0.045:
+            clustered.append(t)
+    tatum = ioi_tatum(clustered)
+    if tatum is None or not audio_path.is_file():
+        return None
+    sr, hop = 22050, 220
+    y, _ = librosa.load(str(audio_path), sr=sr, mono=True, duration=120.0)
+    env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    env = env - env.mean()
+    if env.size < 200 or float(np.dot(env, env)) <= 0:
+        return None
+    ac = np.correlate(env, env, "full")[env.size - 1:]
+    ac = ac / ac[0]
+    out = classify_beat_division(ac, hop / sr, tatum)
+    if out is not None:
+        out["audio"] = audio_path.name
+    return out
+
+
+def grid_onset_collisions(notes: list[dict[str, Any]], slot_times: list[float]) -> dict[str, Any] | None:
+    """How many distinct melody onsets share a grid slot with an earlier one (and so get merged or dropped).
+
+    A grid one metrical level too slow (88 BPM eighths for a 174 BPM hornpipe) keeps every bar line right
+    but silently halves a running melody; slot dominance then keeps one note per slot.
+    """
+    if len(slot_times) < 8:
+        return None
+    starts = sorted(float(n["start"]) for n in notes if float(n.get("amplitude", 0.5)) >= 0.35)
+    clustered: list[float] = []
+    for t in starts:
+        if not clustered or t - clustered[-1] > 0.045:
+            clustered.append(t)
+    if len(clustered) < 20:
+        return None
+    grid = np.asarray(slot_times, dtype=float)
+    idx = np.abs(grid[:, None] - np.asarray(clustered)[None, :]).argmin(axis=0)
+    collided = int(len(idx) - len(set(idx.tolist())))
+    return {"onsets": len(clustered), "collided": collided, "fraction": round(collided / len(clustered), 3)}
+
+
 def estimate_meter_candidates(
     notes: list[dict[str, Any]],
     anchor_sec: float,
@@ -2590,6 +2689,7 @@ def main() -> int:
         measures.append(measure)
 
     section_suggestions = suggest_sections(measures)
+    onset_collisions = grid_onset_collisions(raw_notes, [float(sl["time_sec"]) for mm in measures for sl in mm["slots"]])
     # Beat-level rhythm grammar (swing ratio + triplet beats)
     group_sz = beat_group_slots(meter_num, meter_den, subdivision)
     beat_times_for_grammar = [
@@ -2622,6 +2722,12 @@ def main() -> int:
         if not is_percussion
         else None
     )
+    mix_wav = bundle / "audio" / "full_44k_mono.wav"
+    beat_division = (
+        estimate_beat_division(raw_notes, mix_wav if mix_wav.is_file() else audio_path)
+        if not is_percussion
+        else None
+    )
     if len(tuning_candidates) >= 2:
         best_t = tuning_candidates[0]
         cur = next((t for t in tuning_candidates if list(TUNINGS[t["tuning"]]) == list(open_strings)), None)
@@ -2643,6 +2749,19 @@ def main() -> int:
             f"ternary {pulse_meter['ternary_mass']} vs binary {pulse_meter['binary_mass']}; beats/bar votes "
             f"{pulse_meter['beats_per_bar_votes']}) instead of configured {meter_str}. Re-run with --meter {pulse_meter['meter']}."
         )
+    if beat_division and beat_division["division"] != "ambiguous":
+        compound_cfg = meter_den == 8 and meter_num % 3 == 0
+        if beat_division["division"] == "ternary" and not compound_cfg:
+            warnings.append(
+                f"Running notes group in threes (tatum {beat_division['tatum_sec']}s, ternary score "
+                f"{beat_division['ternary_score']}): this looks like {beat_division['meter']}, not {meter_str}. "
+                f"Re-run with --meter {beat_division['meter']}."
+            )
+        elif beat_division["division"] == "binary" and compound_cfg:
+            warnings.append(
+                f"Running notes group in twos (ternary score {beat_division['ternary_score']}), which contradicts "
+                f"compound {meter_str}. Check the meter (--meter 4/4 or 2/4)."
+            )
     if len(meter_candidates) >= 2:
         top_m, second_m = meter_candidates[0], meter_candidates[1]
         if top_m["meter"] != meter_str and (float(top_m["score"]) - float(second_m["score"])) >= 0.08:
@@ -2727,6 +2846,8 @@ def main() -> int:
         "section_suggestions": section_suggestions,
         "meter_candidates": meter_candidates,
         "pulse_meter_suggestion": pulse_meter,
+        "beat_division": beat_division,
+        "grid_onset_collisions": onset_collisions,
         "rhythm_grammar": rhythm_grammar,
         "tuning_candidates": tuning_candidates,
         "diagnostics": {
