@@ -11,8 +11,10 @@ sys.path.insert(0, str(ROOT / "tools"))
 from auto_refine import propose_candidate_patches
 from backends import fuse_note_ensembles
 from benchmark import compute_deltas, summarize_metrics
+from build_ensemble import merge_musicxml_parts
 from piano_hands import split_piano_hands_viterbi
 from rhythm_grammar import analyze_rhythm_grammar, classify_beat_subdivision, detect_swing_feel
+from verify_score import compute_f0_contour_similarity
 from video_tracker import (
     classify_picking_style,
     extract_segment_observations,
@@ -210,4 +212,80 @@ def test_video_tracker_fretboard_geometry_and_picking_style():
     pick_series = [(i * 0.08, 0.02 * ((-1) ** i)) for i in range(40)]
     assert classify_picking_style(strum_series, neck_length_px=400.0)["style_suggestion"] == "strum"
     assert classify_picking_style(pick_series, neck_length_px=400.0)["style_suggestion"] == "fingerstyle"
+
+
+def test_f0_contour_similarity_timbre_invariant():
+    import numpy as np
+
+    # Identical 440Hz A4 contour -> 1.0
+    f0_a = np.full(20, 440.0)
+    voiced = np.ones(20, dtype=bool)
+    sim_same, n_same = compute_f0_contour_similarity(f0_a, voiced, f0_a * 1.01, voiced)
+    assert n_same == 20
+    assert sim_same is not None and sim_same > 0.99
+
+    # Off by 4 semitones -> low similarity
+    sim_off, _ = compute_f0_contour_similarity(f0_a, voiced, f0_a * (2.0 ** (4.0 / 12.0)), voiced)
+    assert sim_off is not None and sim_off < 0.05
+
+
+def test_build_ensemble_merges_parts_and_pads_measures(tmp_path: Path):
+    xml1 = tmp_path / "voice.musicxml"
+    xml2 = tmp_path / "drums.musicxml"
+    xml1.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<score-partwise version="4.0">
+  <work><work-title>Voice</work-title></work>
+  <part-list>
+    <score-part id="P1">
+      <part-name>Voice</part-name>
+      <score-instrument id="P1-I1"><instrument-name>Voice</instrument-name></score-instrument>
+      <midi-instrument id="P1-I1"><midi-channel>1</midi-channel><midi-program>53</midi-program></midi-instrument>
+    </score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>""",
+        encoding="utf-8",
+    )
+    xml2.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<score-partwise version="4.0">
+  <work><work-title>Drums</work-title></work>
+  <part-list>
+    <score-part id="P1">
+      <part-name>Drum Kit</part-name>
+      <score-instrument id="P1-I36"><instrument-name>Kick</instrument-name></score-instrument>
+      <midi-instrument id="P1-I36"><midi-channel>10</midi-channel><midi-unpitched>36</midi-unpitched></midi-instrument>
+    </score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><unpitched><display-step>F</display-step><display-octave>4</display-octave></unpitched><duration>8</duration><instrument id="P1-I36"/><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <note><unpitched><display-step>F</display-step><display-octave>4</display-octave></unpitched><duration>8</duration><instrument id="P1-I36"/><voice>1</voice><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>""",
+        encoding="utf-8",
+    )
+    tree, stats = merge_musicxml_parts([xml1, xml2], title="Full Band")
+    root = tree.getroot()
+    assert stats["parts_count"] == 2
+    assert stats["measures"] == 2
+    assert stats["parts"][0]["padded_measures"] == 1
+    assert root.findtext("work/work-title") == "Full Band"
+    # Verify ID rewriting & channel 10 preservation
+    parts = root.findall("part")
+    assert [p.get("id") for p in parts] == ["P1", "P2"]
+    assert len(parts[0].findall("measure")) == 2
+    assert parts[1].find(".//instrument").get("id") == "P2-I36"
+    assert root.find("part-list/score-part[@id='P2']/midi-instrument/midi-channel").text == "10"
+
 

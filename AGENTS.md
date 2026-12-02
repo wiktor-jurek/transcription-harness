@@ -68,6 +68,7 @@ Read the matching `SKILL.md` before running a stage (progressive disclosure: onl
 | `tools/extract_notes.py` | Auto tuning calibration, backend router, dual-band bass, phrase-local DP grid, CQT confidence, Viterbi frets, key/section proposals |
 | `tools/patch_score.py` | CLI to view Score IR, `diff-sections`, add/undo patches, and run monotonic `try-patch` trials |
 | `tools/build_score.py` | Multi-layout MusicXML builder (`guitar-linked-tab`, `guitar-standard`, `guitar-tab`, `bass-tab`, `bass-staff`, `piano-grand-staff`, `lead-sheet`, `drum-kit`) |
+| `tools/build_ensemble.py` | Multi-part band conductor score assembler: merges multiple parts/bundles (shared master grid via `extract_notes.py --grid-from`) into one synchronized MusicXML + `.mscz` |
 | `tools/render_verify.py` | Cross-platform MuseScore 4 CLI renderer (`.mscz`, PNGs, PDF, MIDI, WAV, `--export-xml`) |
 | `tools/verify_score.py` | Instrument-aware closed-loop verifier (MusicXML + MIDI + DTW 60-bin pitch-exact CQT residuals / 3-band drum verification) |
 | `tools/review_score.py` | Post-verification weirdness detector, 5-dimension quality rubric (0–100), and bounded anti-spiral stop gate |

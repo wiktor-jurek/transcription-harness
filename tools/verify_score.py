@@ -447,6 +447,53 @@ def _extract_pitch_residuals(
     return hyps[:3]
 
 
+def compute_f0_contour_similarity(
+    f0_orig: np.ndarray,
+    voiced_orig: np.ndarray,
+    f0_ren: np.ndarray,
+    voiced_ren: np.ndarray,
+    *,
+    tol_semitones: float = 0.65,
+) -> tuple[float | None, int]:
+    """Timbre-invariant monophonic pitch-contour agreement over aligned frame pairs.
+
+    Returns ``(similarity in [0, 1] or None, mutually_voiced_frame_count)``.
+    """
+    n = min(len(f0_orig), len(f0_ren), len(voiced_orig), len(voiced_ren))
+    if n <= 0:
+        return None, 0
+    mask = (
+        np.asarray(voiced_orig[:n], dtype=bool)
+        & np.asarray(voiced_ren[:n], dtype=bool)
+        & (np.asarray(f0_orig[:n], dtype=float) > 0.0)
+        & (np.asarray(f0_ren[:n], dtype=float) > 0.0)
+    )
+    count = int(np.sum(mask))
+    if count < 4:
+        return None, count
+    m_o = librosa.hz_to_midi(np.asarray(f0_orig[:n], dtype=float)[mask])
+    m_r = librosa.hz_to_midi(np.asarray(f0_ren[:n], dtype=float)[mask])
+    diff = np.abs(m_o - m_r)
+    # Full credit within ±tol_semitones; smooth Gaussian tail beyond tolerance
+    scores = np.where(diff <= tol_semitones, 1.0, np.exp(-0.5 * ((diff - tol_semitones) / 0.75) ** 2))
+    return float(np.mean(scores)), count
+
+
+def _extract_f0_for_verify(y: np.ndarray, sr: int, hop: int, min_midi: int, max_midi: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """Run fast SwiftF0 (if installed & in-range) for timbre-invariant vocal/wind verification."""
+    try:
+        from backends import _run_swiftf0_track
+    except Exception:
+        return None
+    fmin = float(librosa.midi_to_hz(max(24, min_midi - 2)))
+    fmax = float(librosa.midi_to_hz(min(108, max_midi + 2)))
+    res = _run_swiftf0_track(y, sr, fmin, fmax, hop)
+    if res is None:
+        return None
+    f0, voiced, _ = res
+    return f0, voiced
+
+
 def _audit_percussion_roundtrip(
     y_orig_aligned: np.ndarray,
     y_ren: np.ndarray,
@@ -751,6 +798,18 @@ def audit_audio_roundtrip(
             return 0.0
         return float(np.dot(a, b) / (na * nb))
 
+    # Optional timbre-invariant F0 contour verification for monophonic/vocal/lead-sheet scores
+    is_monophonic_layout = (
+        str(analysis.get("backend") or "") in ("monophonic", "monophonic_ensemble", "swiftf0", "pyin", "rmvpe")
+        or str(analysis.get("layout") or "") == "lead-sheet"
+    )
+    f0_pair: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    if is_monophonic_layout:
+        fo = _extract_f0_for_verify(y_orig_aligned, sr, hop, min_sounding, max_sounding)
+        fr = _extract_f0_for_verify(y_ren, sr, hop, min_sounding, max_sounding)
+        if fo is not None and fr is not None:
+            f0_pair = (fo[0], fo[1], fr[0], fr[1])
+
     rows: list[dict[str, Any]] = []
     all_hypotheses: list[dict[str, Any]] = []
     n_measures = len(measures)
@@ -815,6 +874,19 @@ def audit_audio_roundtrip(
         lin_pe_sim = float(np.mean(linear_beat_sims)) if linear_beat_sims else 0.0
         beat_min = float(np.min(beat_sims)) if beat_sims else 0.0
 
+        f0_sim: float | None = None
+        if f0_pair is not None:
+            f0_orig_arr, v_orig_arr, f0_ren_arr, v_ren_arr = f0_pair
+            o_idx = np.clip(mapped_orig_frames, 0, len(f0_orig_arr) - 1)
+            r_idx = np.clip(np.arange(f0_r, f1_r, dtype=int), 0, len(f0_ren_arr) - 1)
+            f0_sim, f0_n = compute_f0_contour_similarity(
+                f0_orig_arr[o_idx], v_orig_arr[o_idx], f0_ren_arr[r_idx], v_ren_arr[r_idx]
+            )
+            # On vocals/winds, timbre-invariant F0 agreement rescues bars where SoundFont formants
+            # mismatch the real singer even though the written melody matches the F0 contour.
+            if f0_sim is not None and f0_n >= 6:
+                pe_sim = max(pe_sim, 0.5 * pe_sim + 0.5 * f0_sim)
+
         # Onset envelope correlation over DTW-aligned rendered frames (±23ms attack tolerance)
         oo = onset_orig_tight[mapped_orig_frames]
         or_ = onset_ren_tight[f0_r:f1_r]
@@ -870,6 +942,7 @@ def audit_audio_roundtrip(
                 "beat_min_similarity": round(beat_min, 4),
                 "chroma_similarity": round(c_sim, 4),
                 "bass_similarity": round(b_sim, 4),
+                "f0_contour_similarity": None if f0_sim is None else round(f0_sim, 4),
                 "onset_similarity": round(o_sim, 4),
                 "grid_onset_similarity": None if grid_o_sim is None else round(grid_o_sim, 4),
                 "linear_onset_similarity": round(linear_o_sim, 4),
@@ -884,6 +957,8 @@ def audit_audio_roundtrip(
     dtw_gap = round(mean_pe - mean_lin_pe, 4)
     mean_chroma = float(np.mean([r["chroma_similarity"] for r in rows]))
     mean_bass = float(np.mean([r["bass_similarity"] for r in rows]))
+    f0_vals = [float(r["f0_contour_similarity"]) for r in rows if r.get("f0_contour_similarity") is not None]
+    mean_f0 = round(float(np.mean(f0_vals)), 4) if f0_vals else None
     mean_onset = float(np.mean([r["onset_similarity"] for r in rows]))
     mean_linear_onset = float(np.mean([r["linear_onset_similarity"] for r in rows]))
     interior_warps = [abs(float(r["dtw_warp_ratio"]) - 1.0) for r in rows[:-1]] if len(rows) > 1 else [0.0]
@@ -931,6 +1006,7 @@ def audit_audio_roundtrip(
             "dtw_vs_linear_gap": dtw_gap,
             "mean_chroma_similarity": round(mean_chroma, 4),
             "mean_bass_similarity": round(mean_bass, 4),
+            "mean_f0_contour_similarity": mean_f0,
             "mean_onset_similarity": round(mean_onset, 4),
             "mean_linear_onset_similarity": round(mean_linear_onset, 4),
             "mean_warp_deviation": round(float(np.mean(interior_warps)), 4),

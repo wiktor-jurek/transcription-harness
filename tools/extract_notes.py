@@ -2090,6 +2090,11 @@ def main() -> int:
         action="store_true",
         help="Re-run only Viterbi fretting (using updated video position observations / fingering prior) on existing quantized_measures.json without re-extracting audio",
     )
+    parser.add_argument(
+        "--grid-from",
+        default=None,
+        help="Lock bar/slot timing onto a shared master quantized_measures.json (or bundle dir) for synchronized multi-part ensemble transcription",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON summary")
     args = parser.parse_args()
 
@@ -2340,24 +2345,67 @@ def main() -> int:
         raw_notes, pause_gaps, duration_sec, beat_times=neural_beats["beats"] if neural_beats else None
     )
 
-    # Rhythm grid (steady + phrase-local DP drift tracking, beat-track elastic fallback, or rubato)
-    grid_info = estimate_rhythm_grid(
-        raw_notes,
-        y_analysis,
-        sr,
-        meter_num,
-        meter_den,
-        subdivision=subdivision,
-        feel=feel,
-        override_eighth_sec=override_eighth_sec,
-        enable_local_tracking=not args.no_local_grid,
-        pause_gaps=pause_gaps,
-        harmonic_cycle=None if is_percussion else estimate_harmonic_cycle(y_analysis, sr),
-        neural_beats=neural_beats,
-    )
-    dynamic_times: list[float] | None = grid_info.pop("dynamic_slot_times", None)
-    slot_sec = grid_info["slot_sec"]
-    anchor = grid_info["grid_anchor_sec"]
+    # Rhythm grid: either lock onto a shared master grid (--grid-from) for synchronized
+    # multi-part band transcription, or estimate independently from audio.
+    shared_master_measures: int | None = None
+    if args.grid_from:
+        gf_path = Path(args.grid_from).resolve()
+        if gf_path.is_dir():
+            gf_path = gf_path / "extracted" / "quantized_measures.json"
+        if not gf_path.is_file():
+            emit_error(f"--grid-from file not found: {gf_path}", as_json=args.json)
+            return 1
+        master_q = json.loads(gf_path.read_text(encoding="utf-8"))
+        m_measures = master_q.get("measures") or []
+        m_grid = dict((master_q.get("analysis") or {}).get("grid") or {})
+        m_sub = int((master_q.get("analysis") or {}).get("subdivision") or subdivision)
+        if not m_measures:
+            emit_error(f"--grid-from has no measures: {gf_path}", as_json=args.json)
+            return 1
+        shared_master_measures = len(m_measures)
+        # Build exact per-slot timestamps matching this part's bar_slots on every master measure
+        m_slot_times: list[float] = []
+        base_slot_sec = float(m_grid.get("slot_sec", m_grid.get("eighth_sec", 0.25))) * (m_sub / float(subdivision))
+        for m_idx, mm in enumerate(m_measures):
+            ms = mm.get("slots") or []
+            t0 = float(mm.get("start_sec", ms[0]["time_sec"] if ms else 0.0))
+            if m_idx + 1 < len(m_measures):
+                t1 = float(m_measures[m_idx + 1].get("start_sec", t0 + bar_slots * base_slot_sec))
+            else:
+                t1 = t0 + bar_slots * base_slot_sec
+            if t1 <= t0 + 0.05:
+                t1 = t0 + bar_slots * base_slot_sec
+            for s_i in range(bar_slots):
+                m_slot_times.append(t0 + (t1 - t0) * (s_i / float(bar_slots)))
+        grid_info = {
+            **m_grid,
+            "slot_sec": round(base_slot_sec, 5),
+            "subdivision": subdivision,
+            "grid_mode": "shared_master_grid",
+            "shared_grid_from": str(gf_path),
+            "dynamic_grid_active": True,
+        }
+        dynamic_times = m_slot_times
+        slot_sec = float(grid_info["slot_sec"])
+        anchor = float(grid_info.get("grid_anchor_sec", m_slot_times[0] if m_slot_times else 0.0))
+    else:
+        grid_info = estimate_rhythm_grid(
+            raw_notes,
+            y_analysis,
+            sr,
+            meter_num,
+            meter_den,
+            subdivision=subdivision,
+            feel=feel,
+            override_eighth_sec=override_eighth_sec,
+            enable_local_tracking=not args.no_local_grid,
+            pause_gaps=pause_gaps,
+            harmonic_cycle=None if is_percussion else estimate_harmonic_cycle(y_analysis, sr),
+            neural_beats=neural_beats,
+        )
+        dynamic_times = grid_info.pop("dynamic_slot_times", None)
+        slot_sec = grid_info["slot_sec"]
+        anchor = grid_info["grid_anchor_sec"]
 
     slots: dict[int, list[dict[str, Any]]] = {}
     dyn_arr = np.array(dynamic_times, dtype=float) if dynamic_times else None
@@ -2402,7 +2450,7 @@ def main() -> int:
     max_slot = max(slots.keys()) if slots else 0
     if layout in ("piano-grand-staff", "lead-sheet", "bass-staff") and slots:
         max_slot = max(start + note["dur_slots"] - 1 for start, notes in slots.items() for note in notes)
-    num_measures = (max_slot // bar_slots) + 1
+    num_measures = shared_master_measures if shared_master_measures is not None else ((max_slot // bar_slots) + 1)
     total_slots = num_measures * bar_slots
 
     is_monophonic_backend = backend in ("monophonic", "monophonic_ensemble", "swiftf0", "pyin", "rmvpe")
