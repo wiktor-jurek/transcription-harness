@@ -31,6 +31,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import policy
 from backends import BACKENDS, run_backend
 from verification_evidence import fingerprint
 from manifest import (
@@ -2042,6 +2043,37 @@ def resolve_audio_input(
     return bundle / "audio" / "full_44k_mono.wav"
 
 
+def _record_fact_provenance(
+    manifest: dict[str, Any],
+    args: argparse.Namespace,
+    meter_str: str,
+    tuning_label: str,
+    key_cands_written: list[dict[str, Any]],
+    key_cands_sounding: list[dict[str, Any]],
+    is_percussion: bool,
+) -> None:
+    """Keep manifest provenance honest after extraction.
+
+    - An explicit --meter/--tuning that is not simply a re-statement of a user-confirmed fact is an
+      `agent_override` (the agent weighed the evidence); preflight then warns instead of blocking.
+    - An unconfirmed (empty/default/unknown) written key is replaced by the audio estimate.
+    """
+    mus = manifest.setdefault("musical", {})
+    prov = manifest.setdefault("provenance", {})
+    if args.meter and not (prov.get("meter") in policy.CONFIRMED_PROVENANCE and args.meter == mus.get("meter")):
+        prov["meter"] = policy.AGENT_OVERRIDE
+    if args.tuning and not (prov.get("tuning") in policy.CONFIRMED_PROVENANCE and tuning_label == mus.get("tuning")):
+        prov["tuning"] = policy.AGENT_OVERRIDE
+    key_prov = prov.get("key_written")
+    if not is_percussion and key_cands_written and (
+        not mus.get("key_written") or key_prov in policy.UNCONFIRMED_PROVENANCE
+    ):
+        mus["key_written"] = str(key_cands_written[0]["key"])
+        if key_cands_sounding:
+            mus["key_sounding"] = str(key_cands_sounding[0]["key"])
+        prov["key_written"] = policy.AUDIO_ESTIMATED
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Extract notes/hits via pluggable backends (polyphonic, monophonic, percussion)")
     parser.add_argument("bundle", help="Path to transcriptions/<slug>")
@@ -2720,6 +2752,7 @@ def main() -> int:
     mus["instrument"] = canon_inst
     mus["backend"] = backend
     mus["meter"] = meter_str
+    _record_fact_provenance(manifest, args, meter_str, tuning_label, key_cands_written, key_cands_sounding, is_percussion)
     mus["tuning"] = tuning_label
     mus["capo"] = capo
     mus["max_fret"] = max_fret

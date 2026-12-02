@@ -1,52 +1,40 @@
 ---
 name: musical-intake
-description: Run a focused, instrument-agnostic musical interview before extracting audio or building a score, then persist the confirmed facts into transcriptions/<slug>/manifest.json and intake.md.
+description: Use when starting a new recording, before ./th init - runs the single short musical interview (instrument, solo vs mix, meter, key, notation) and records each answer with honest provenance in manifest.json and intake.md.
 ---
 
-# Musical Intake Skill
+# Musical Intake
 
-Never jump straight into audio extraction or guess musical constraints blindly. 30 seconds of human musical context eliminates most transcription errors (wrong backend, Demucs artifacts on solo recordings, wrong clef/key spelling, wrong meter beaming).
+Thirty seconds of the user's knowledge prevents most transcription errors: wrong backend, Demucs artifacts on a solo take, wrong meter, wrong key spelling. Guessing is worse than asking. Worse still is recording a guess as if the user had said it.
 
-## Before Asking the User Anything
+## Before asking anything
 
-1. Inspect `ingest/` to see what media file(s) exist.
-2. Run `ffprobe` on the candidate file(s) so you already know duration, sample rate, channels, and video resolution.
-3. **If the file has a video stream**, grab 4–6 quick preview frames with `ffmpeg` (e.g., at 10%, 30%, 50%, 70% of duration) so you can already see the instrument, capo fret, playing style (fingerstyle vs. pick/strum), and whether the fretboard is visible before asking.
-4. **Never ask questions you can answer by inspecting the file.** State what you found in 2–3 bullets, then ask only for the musical facts that matter.
+1. `./th status` shows the media in `ingest/`. Run `ffprobe` on the candidate file.
+2. If it has video, grab 4–6 frames (`ffmpeg -ss <t> -i <file> -frames:v 1 <out>.jpg` at roughly 10/30/50/70% of the duration) to see the instrument, capo, playing style, and whether the fretboard is visible.
+3. Never ask what the file already answers. State what you found in 2–3 bullets.
 
-## Questions to Ask (1 Short Round)
+## One round of questions
 
-Reassure the user that rough guesses or "not sure" are fine:
-1. **Confirm target file** (if multiple files exist in `ingest/`).
-2. **Song & instrumentation:** Title/composer (if known), instrument(s) playing (e.g., guitar, tin whistle, flute, fiddle, piano, voice, bass, drum kit, brass), and **solo recording vs. multi-instrument mix** *(decides whether Demucs runs and which stem to isolate)*.
-3. **Meter, feel & key:** Meter (`4/4`, `3/4`, `6/8`, `9/8`, etc.), feel (`steady` vs. `rubato`), and key if pitched *(we cross-check written vs. sounding pitch from the audio)*.
-4. **Instrument & layout specifics:**
-   - **Plucked strings (guitar, bass, ukulele):** tuning (`EADGBE`, `DADGAD`, `BASS_4`, or custom pitches like `D2,A2,D3,G3,A3,D4`), capo fret, and layout (`guitar-linked-tab`, `guitar-standard`, `guitar-tab`, `bass-tab`).
-   - **Monophonic winds, strings, voice & brass (tin whistle, flute, fiddle, cello, sax, trumpet):** `lead-sheet` or `bass-staff` (plus whether it's a transposing instrument).
-   - **Keys / piano:** `piano-grand-staff` or `lead-sheet`.
-   - **Drums / percussion:** `drum-kit` (and whether kick/snare/hi-hat/cymbals/toms are all present).
-   - Any known sections (e.g., `1:A,9:B,17:A'`).
+Tell the user that rough answers and "not sure" are fine:
 
-## After the User Replies
+1. Which file (if several), title/artist if known.
+2. Instrument(s), and **solo recording or a mix** (this decides whether stems are separated).
+3. Meter and feel (`4/4`, `3/4`, `6/8`, ...; steady or rubato), and key if pitched.
+4. Notation:
+   - plucked strings: tuning, capo, `guitar-linked-tab` / `guitar-standard` / `guitar-tab` / `bass-tab`
+   - winds, bowed strings, voice, brass: `lead-sheet` or `bass-staff`; transposing instrument?
+   - keys: `piano-grand-staff` or `lead-sheet`
+   - drums: `drum-kit` (which pieces are present)
+   - known sections, e.g. `1:A,9:B,17:A'`
 
-Initialize the bundle — `init_transcription.py` resolves the instrument profile automatically (`--backend` and `--layout` are inferred from `--instrument` unless overridden):
+## Record the answers
 
 ```bash
-# Example 1: Tin whistle jig
-tools/.venv/bin/python tools/init_transcription.py "whistle.mp4" \
-  --slug "kesh-jig" --title "The Kesh Jig" \
-  --instrument "tin-whistle" --mix-type solo --meter "6/8" --key "G"
-
-# Example 2: Drum kit groove
-tools/.venv/bin/python tools/init_transcription.py "groove.wav" \
-  --slug "funk-groove" --title "Funk Groove" \
-  --instrument "drum-kit" --mix-type solo --meter "4/4" --subdivision 16
-
-# Example 3: Fingerstyle guitar
-tools/.venv/bin/python tools/init_transcription.py "clip.mp4" \
-  --slug "slip-jig" --title "Some Slip Jig" \
-  --instrument "acoustic-guitar" --mix-type solo --meter "9/8" \
-  --key "Em" --tuning "DADGAD" --capo 0 --layout "guitar-linked-tab"
+./th init <file> --slug kesh-jig --title "The Kesh Jig" \
+  --instrument tin-whistle --mix-type solo --meter 6/8 --key unknown
 ```
 
-Always cross-check user assumptions against audio & video evidence in Stage 2, and update `manifest.json` + `intake.md` with verified truth.
+- Pass `unknown` for every fact the user doesn't know (`--meter`, `--key`, `--mix-type`, `--tuning`, `--capo`). Omitted flags are recorded as `default`. Only what the user actually said becomes `user_intake`.
+- `unknown` keys are estimated from the audio during extraction (`audio_estimated`). An unknown meter is checked against audio evidence by the preflight, which blocks and suggests a value when they disagree.
+- `init` refuses to overwrite an existing bundle. Continue it with `./th status`, or start over with `--force`, which archives the old state under `archive/<timestamp>/`.
+- `--backend` and `--layout` default from the instrument profile.

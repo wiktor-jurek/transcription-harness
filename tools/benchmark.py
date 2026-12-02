@@ -29,7 +29,7 @@ ROOT_DIR = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from manifest import emit_json
+from manifest import emit_error, emit_json
 
 
 def discover_bundles(transcriptions_dir: Path, selected: list[str] | None = None) -> list[Path]:
@@ -51,7 +51,10 @@ def discover_bundles(transcriptions_dir: Path, selected: list[str] | None = None
 
 def _run_tool(script_name: str, args: list[str]) -> tuple[bool, str]:
     cmd = [sys.executable, str(TOOLS_DIR / script_name), *args]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return False, f"{script_name} timed out after 300s"
     if res.returncode != 0:
         msg = (res.stderr or res.stdout or "").strip().splitlines()
         return False, msg[-1] if msg else f"exit {res.returncode}"
@@ -179,6 +182,24 @@ def compute_deltas(current: dict[str, Any], baseline: dict[str, Any]) -> dict[st
     return {"summary": summary_delta, "bundles": bundle_deltas}
 
 
+# A bundle regresses when a metric moves the wrong way by more than this.
+REGRESSION_TOLERANCE = {"review_score": -1.0, "pitch_exact": -0.01, "onset_sim": -0.02, "high_findings": 0.0}
+
+
+def find_regressions(deltas: dict[str, Any]) -> list[dict[str, Any]]:
+    """Per-bundle metric regressions beyond tolerance (high_findings regresses when it goes up)."""
+    out: list[dict[str, Any]] = []
+    for slug, d in (deltas.get("bundles") or {}).items():
+        for metric, tol in REGRESSION_TOLERANCE.items():
+            val = d.get(metric)
+            if val is None:
+                continue
+            worse = val > tol if metric == "high_findings" else val < tol
+            if worse:
+                out.append({"bundle": slug, "metric": metric, "delta": val})
+    return out
+
+
 def _fmt_num(val: Any, width: int = 5, prec: int = 3) -> str:
     if isinstance(val, (int, float)):
         return f"{val:{width}.{prec}f}"
@@ -226,8 +247,15 @@ def main() -> int:
     parser.add_argument("--rerun", choices=["none", "review", "verify", "engrave", "extract"], default="none", help="Re-run stages before collecting metrics")
     parser.add_argument("--save", default="", help="Save JSON benchmark snapshot to this path")
     parser.add_argument("--compare", default="", help="Compare against a previously saved JSON snapshot")
+    parser.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="With --compare: exit 3 if any bundle regresses beyond tolerance (gate for graduating harness changes)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args()
+    if args.fail_on_regression and not args.compare:
+        parser.error("--fail-on-regression requires --compare <baseline.json>")
 
     selected = [s for s in args.bundles.split(",") if s.strip()] if args.bundles else None
     bundles = discover_bundles(Path(args.dir), selected=selected)
@@ -252,11 +280,16 @@ def main() -> int:
     if errors:
         payload["errors"] = errors
 
+    regressions: list[dict[str, Any]] = []
     if args.compare:
         comp_path = Path(args.compare)
-        if comp_path.is_file():
-            baseline = json.loads(comp_path.read_text(encoding="utf-8"))
-            payload["deltas"] = compute_deltas(payload, baseline)
+        if not comp_path.is_file():
+            emit_error(f"Baseline {comp_path} not found.", hint="Create one first with --save <path>.", as_json=args.json)
+            return 2
+        baseline = json.loads(comp_path.read_text(encoding="utf-8"))
+        payload["deltas"] = compute_deltas(payload, baseline)
+        regressions = find_regressions(payload["deltas"])
+        payload["regressions"] = regressions
 
     if args.save:
         out_path = Path(args.save)
@@ -271,6 +304,10 @@ def main() -> int:
             print("\nStage errors:")
             for slug, errs in errors.items():
                 print(f"  {slug}: {'; '.join(errs)}")
+        for r in regressions:
+            print(f"REGRESSION {r['bundle']}: {r['metric']} {r['delta']:+}")
+    if args.fail_on_regression and regressions:
+        return 3
     return 0 if not errors else 1
 
 

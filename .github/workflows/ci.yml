@@ -19,9 +19,47 @@ jobs:
       - name: Install system audio libraries
         run: sudo apt-get update && sudo apt-get install -y libsndfile1 ffmpeg
 
+      - name: Sync tools environment (core + dev + MCP server)
+        working-directory: tools
+        run: uv sync --python 3.11 --extra dev --extra serve
+
+      - name: Lint tools and tests
+        run: tools/.venv/bin/ruff check --config tools/pyproject.toml tools tests
+
+      - name: Run test suite (includes the synthetic e2e run up to MusicXML)
+        run: tools/.venv/bin/pytest -v
+
+  e2e-musescore:
+    # Full render -> verify -> review loop on the synthetic fixture with MuseScore 4 headless.
+    # Experimental until it has been green on main a few times; then drop continue-on-error.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      MUSESCORE_APPIMAGE_URL: https://github.com/musescore/MuseScore/releases/download/v4.7.5/MuseScore-Studio-4.7.5.260831071-x86_64.AppImage  # same version as local testing
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2t64 || \
+          sudo apt-get install -y libsndfile1 ffmpeg libegl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 libnss3 libasound2
+
+      - name: Install MuseScore 4 (AppImage, extracted)
+        run: |
+          curl -fsSL -o mscore.AppImage "$MUSESCORE_APPIMAGE_URL"
+          chmod +x mscore.AppImage
+          ./mscore.AppImage --appimage-extract > /dev/null
+          echo "MUSESCORE_BIN=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
+
       - name: Sync tools environment
         working-directory: tools
         run: uv sync --python 3.11 --extra dev
 
-      - name: Run test suite
-        run: tools/.venv/bin/pytest -v
+      - name: Run synthetic end-to-end pipeline
+        run: tools/.venv/bin/pytest -v -m e2e

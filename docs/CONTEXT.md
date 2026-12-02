@@ -25,4 +25,9 @@ Provide an agent-driven local music transcription workflow:
 | Intake sheet (`intake.md`) | Human-readable musical brief paired with canonical `manifest.json` (title, composer, instrumentation, solo vs. mix, key, time signature, tuning/capo, desired notation layout, arrangement notes). |
 | Extraction pipeline | Local deterministic/ML analysis scripts that turn raw media into 44.1 kHz WAV, optional separated stems, note or hit events, tempo/beat grid, and optional video reference frames. |
 | MuseScore MCP | Local MCP server (`lenborje/musescore-mcp`) bridging AI agents to MuseScore Studio 4 via a QML WebSocket plugin. |
+| `./th` | Repo-root launcher for the `th` CLI. `./th status` is the state machine agents follow; `./th ship` is the delivery gate. |
+| Fact provenance | Where each intake fact came from: `user_intake` (confirmed), `default`, `unknown`, `audio_estimated` (unconfirmed), `agent_override` (explicit flag). Unconfirmed facts that contradict the audio block the preflight. |
+| Preflight (`extracted/preflight.json`) | Pre-engrave review of the extraction. Its verdict and inputs hash gate the build. |
+| Policy (`tools/policy.py`) | The only place thresholds, verdict sets, the stop gate and remediation commands are defined. |
+| Opening A/B (`renders/<slug>_opening_ab.mp3` / `.png`) | First ~12 s of the original then the render (audio), and an onset/chroma overlay (image), used for the required audition. |
 | Score IR (`score_view.txt` + `patches.json`) | Compact bar-by-bar text view of the transcription paired with declarative patch operations merged during MusicXML generation. |

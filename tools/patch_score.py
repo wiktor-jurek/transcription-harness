@@ -5,7 +5,6 @@ and run monotonic hill-climbing patch trials (`try-patch`) gated by closed-loop 
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import shutil
 import subprocess
@@ -75,12 +74,17 @@ def _run_rebuild_and_verify(bundle: Path, *, audio_only: bool = False) -> tuple[
         cmd = [py, str(TOOLS_DIR / script), str(bundle), "--json"]
         if script == "render_verify.py" and audio_only:
             cmd.append("--audio-only")
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            return False, {"error": f"{script} timed out after 180s"}
         # verify_score returns 0 for pass/warn and 1 for fail
         if res.returncode != 0 and script != "verify_score.py":
             return False, {"error": f"{script} failed: {res.stderr[-400:] or res.stdout[-400:]}"}
+    # Read the saved report rather than stdout: `verify_score.py --json` prints only a compact summary.
+    report_path = bundle / "renders" / "verification_report.json"
     try:
-        report = json.loads(res.stdout)
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
     except json.JSONDecodeError:
         report = {}
     if not verification_is_current(bundle, report) or not report.get("evidence", {}).get("render_current"):

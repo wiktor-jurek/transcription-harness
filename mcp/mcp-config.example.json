@@ -1,5 +1,9 @@
 {
   "mcpServers": {
+    "transcription-harness": {
+      "command": "/absolute/path/to/transcription-harness/th",
+      "args": ["serve"]
+    },
     "musescore": {
       "command": "musescore-mcp",
       "args": [],

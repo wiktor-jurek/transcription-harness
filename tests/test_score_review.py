@@ -309,7 +309,7 @@ def test_cli_idempotent_pass_tracking_and_budget_stop(tmp_path: Path) -> None:
 
     def run_review(*extra: str) -> dict[str, Any]:
         res = subprocess.run(
-            [sys.executable, str(TOOLS_DIR / "review_score.py"), str(bundle), "--json", *extra],
+            [sys.executable, str(TOOLS_DIR / "review_score.py"), str(bundle), "--json", "--full", *extra],
             capture_output=True,
             text=True,
             check=True,

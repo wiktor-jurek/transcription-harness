@@ -163,7 +163,7 @@
 - **Consequences:** On a standard-tuned neo-soul test recording, playability rose 10.9 → 12.2 and the shapes became 7th-position voicings with open strings. Pitches never change. The prior is chunked at 40 onsets per pass, so it has no context across chunk boundaries. Swapping in a stronger checkpoint later only needs the same token interface.
 
 
-## Phrase fingering and player-confirmed TAB
+## ADR-016 addendum: Phrase Fingering and Player-Confirmed TAB
 
 The phrase solver charges for moving the hand between attacks. Charging separately for the absolute fret at every attack made a run of repeated notes progressively cheaper near the nut. The solver now considers playable shapes before scoring the transition, video evidence and fingering model. A subsequent majority vote used to overwrite individual decisions within a fixed 16-slot window. The optimized path now supplies the final assignments.
 
@@ -191,3 +191,38 @@ For exact reference fingerings, a `replace_slot` patch can carry `"confirmed_tab
   - **Beat-level rhythm grammar & onset verification (`tools/rhythm_grammar.py`, `tools/verify_score.py`):** Classify each beat across `straight_8` / `straight_16` / `triplet_8` / `swing_8` with a parsimony prior (`analysis.json["rhythm_grammar"]`), and apply a `±23ms` (`size=3`) tolerance kernel on DTW-aligned onset envelopes in `verify_score.py`.
   - **Playable piano hand-split & automated self-healing (`tools/piano_hands.py`, `tools/auto_refine.py`):** Replace fixed Middle-C splitting in `build_score.py` with Viterbi DP hand-assignment optimizing span, register comfort, and centroid continuity; add `auto_refine.py` to convert CQT pitch residuals and `semitone_crunch`/`octave_blip` findings into batched monotonic `try-patch --per-bar` trials.
 - **Consequences:** All 94 tests pass (`tests/test_sota_upgrades.py`), `mean_onset_sim` across the 8 bundles rises from `0.480` to `0.616` (`+0.136`), `video_tracker.py` runs zero-touch on real performance videos, and `doctor.py` verifies the full installed audio/video stack.
+
+## ADR-019: Cross-Harness Portability, Unified `th` State-Machine CLI & Autonomous Loop Hardening
+
+- **Status:** Accepted
+- **Context:** Auditing the harness against popular coding agent harnesses (Claude Code, Codex CLI, Cursor, SWE-agent, OpenHands) surfaced five operational gaps: (1) 17 standalone Python scripts required agents to memorize pipeline choreography from ~6,000 words of duplicated markdown; (2) hard-blocking on native audio audition stalled text-only harnesses that cannot ingest `.mp3` files; (3) `subprocess.run` calls lacked timeouts, `save_manifest` wrote non-atomically, `compute_stage_hash` relied on integer `st_mtime`, and Linux headless MuseScore CLI lacked `QT_QPA_PLATFORM=offscreen`; (4) `.claude/skills` and `@AGENTS.md` were missing for Claude Code auto-discovery, while `setup.sh` unconditionally synced all heavy optional extras; and (5) no programmatic delivery gate or per-run telemetry log existed.
+- **Decision:**
+  - **Unified `th` CLI (`tools/cli.py`, `[project.scripts]`):** Single entrypoint exposing `th status <bundle> --json` (deterministic pipeline state machine recommending the exact next command), `th ship <bundle> --json` (programmatic Critic/delivery gate), pass-through dispatch to all 17 tools, and automatic `run_log.jsonl` telemetry.
+  - **Reliability hardening (`tools/manifest.py`, all CLI tools):** Atomic temp-file + `os.replace()` manifest saves, content-based SHA-256 `compute_stage_hash`, automatic `QT_QPA_PLATFORM=offscreen` on headless Linux (`mscore_env()`), and explicit `timeout=` bounds on every `subprocess.run`.
+  - **Cross-harness portability:** Symlink `.claude/skills -> ../.agents/skills`, update `CLAUDE.md` to `@AGENTS.md`, add `--auditioned-by {agent,human,visual_fallback}` in `review_score.py`, split `setup.sh` into lightweight core vs. `--full`, trim `AGENTS.md`, and add `ruff` + contract tests to CI.
+- **Consequences:** Any coding harness (multimodal or text-only, macOS or headless Linux) can drive the pipeline reliably via `th status` -> stage commands -> `th ship` with bounded subprocess execution and minimal prompt overhead.
+
+## ADR-020: Evidence-Driven Agent Contract, Fact Provenance, Single Policy Module, MCP Server & Agent Evals
+
+- **Status:** Accepted
+- **Context:** An audit of ADR-019 against Claude Code, Codex, Antigravity, SWE-agent and OpenHands practice found that the loop still depended on agents following prose:
+  - `th status` printed `th ...` commands that were not on `PATH`, and could print commands containing `<placeholders>` as the next step, so a literal driver looped or hit shell redirects.
+  - Status trusted stage timestamps, so it rendered a stale MusicXML after a re-extract, re-verified a stale render, and accepted reviews and auditions that no longer matched the score.
+  - `init` recorded defaults (4/4, C, standard tuning) as if the user had said them, and a "not sure" meter silently became 4/4 when the meter evidence margin was small.
+  - Thresholds (85/72/2/3) were restated in five docs and two modules and had drifted. The audition could be recorded with no notes and no current A/B. `init` overwrote existing bundles. `musescore-mcp` and the fingering model were unpinned. There was no MCP server, no way to measure an agent's run, and no end-to-end test.
+- **Decision:**
+  - **`tools/policy.py`** holds every threshold, verdict set, the stop gate, delivery requirements, provenance categories and remediation templates. Docs point to it instead of restating numbers. The low-quality floor is the critic minimum (75).
+  - **Evidence-bound stages:** build, render, preflight, review and audition each record content hashes of their inputs (`verification_evidence.py`). `th status` recomputes them and routes to the stage whose evidence is stale. Blocking preflights outrank an existing score (except a live `.mscz`).
+  - **Runnable contract:** a repo-root `./th` launcher; `next_command` is always runnable, with placeholder commands moved to `alternatives` and flagged `next_command_needs_input`. Status adds `needs_user`/`user_prompt`, `skippable`/`skip_command` (`th skip` records a reason in the manifest), `unconfirmed_facts`, and a workspace overview with no bundle argument.
+  - **Fact provenance:** `init` records `user_intake`, `default` or `unknown` per fact, refuses to overwrite without `--force` (which archives the old state), and accepts `unknown`. Extraction records `audio_estimated` keys and `agent_override` flags. The preflight blocks on `unconfirmed_meter_mismatch`, `ambiguous_meter` and `unconfirmed_tuning_mismatch`, with the suggested value in the remediation.
+  - **Honest audition:** notes of at least the policy minimum, bound to the current A/B and verification hashes; `visual_fallback` requires the new onset/chroma overlay PNG (`opening_overlay.py`).
+  - **Compact JSON:** `verify --json` and `review --json` print summaries; `--full` returns the complete reports.
+  - **MCP server (`th serve`, extra `serve`)** exposing status, stages, patching, audition, skip, image viewing (sandboxed to the repo and transcriptions) and ship as typed tools.
+  - **Evals:** `synth_fixture.py` known-answer recordings, `th eval` (outcome, loops, gate blocks vs. failures, audition honesty, note F1, meter/key recovery), `evals/run_agent_eval.sh` for headless agents, and a `pytest -m e2e` test that drives a fixture through `./th status` alone.
+  - **Guardrails:** `benchmark --compare --fail-on-regression`; extend-harness work happens on a branch with user approval. `musescore-mcp` and the fingering model revision are pinned. CI lints with ruff and runs an experimental MuseScore AppImage e2e job.
+  - **Skills** use "Use when…" descriptions and `./th` commands only. An Antigravity `/transcribe` workflow sits in `.agents/workflows/`.
+- **Consequences:**
+  - The synthetic piano waltz (meter and key passed as `unknown`) runs to a reviewed score by following `./th status` alone. Status recovers 3/4 and G via the preflight block, and the run reaches note F1 1.0.
+  - Legacy bundles without evidence hashes show as `render_needed` or `review_needed` until re-run.
+  - The new benchmark gate flagged review-score regressions against the saved baseline that predate this change. Those bundles were re-reviewed after the baseline was saved.
+  - `extract_notes.py` and `review_score.py` are still large; only the stop gate moved out.

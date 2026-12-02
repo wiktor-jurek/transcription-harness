@@ -37,6 +37,7 @@ from manifest import (
     record_stage,
     save_manifest,
 )
+from verification_evidence import build_evidence
 from music_theory import (
     DRUM_KIT_MAP,
     DRUM_MIDI_TO_PART,
@@ -1080,6 +1081,7 @@ def main() -> int:
     stage_inputs = [quant_path] + ([patches_path] if patches_path.exists() and not args.no_patches else [])
     stage_params = {"title": title, "composer": composer, "arranger": arranger, "key": key_name, "layout": layout, "style": style, "instrument": instrument, "sections": sec_str_map}
     record_stage(manifest, "build_score", compute_stage_hash(stage_inputs, stage_params), stage_params)
+    manifest["build_evidence"] = build_evidence(bundle)
     save_manifest(bundle, manifest)
 
     if args.json:

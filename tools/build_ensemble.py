@@ -32,7 +32,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from manifest import emit_error, emit_json, find_mscore_bin, load_manifest
+from manifest import emit_error, emit_json, find_mscore_bin, load_manifest, mscore_env
 
 
 def _resolve_musicxml_path(item: str) -> Path:
@@ -224,9 +224,14 @@ def _render_ensemble_mscore(xml_path: Path, out_dir: Path, slug: str) -> dict[st
     mid = out_dir / f"{slug}_rendered.mid"
     wav = out_dir / f"{slug}_rendered.wav"
 
+    ms_env = mscore_env()
+
     def _run(target: Path, extra: list[str] | None = None) -> None:
         cmd = [str(mscore), *(extra or []), "-o", str(target), str(xml_path)]
-        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(cmd, check=False, capture_output=True, text=True, env=ms_env, timeout=120)
+        except subprocess.TimeoutExpired:
+            pass
 
     _run(mscz)
     _run(pdf)

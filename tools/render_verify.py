@@ -19,10 +19,11 @@ from manifest import (
     emit_json,
     find_mscore_bin,
     load_manifest,
+    mscore_env,
     save_manifest,
     utc_now_iso,
 )
-from verification_evidence import render_evidence
+from verification_evidence import render_evidence, score_inputs
 
 
 def main() -> int:
@@ -90,14 +91,15 @@ def main() -> int:
 
     # Clean old outputs
     ab_mp3_out = renders_dir / f"{stem}_opening_ab.mp3"
+    ab_png_out = renders_dir / f"{stem}_opening_ab.png"
     if args.audio_only:
         for p in (midi_out, wav_out):
             p.unlink(missing_ok=True)
         outputs = [str(midi_out)]
     else:
-        for old in renders_dir.glob(f"{stem}*.png"):
+        for old in renders_dir.glob(f"{stem}-*.png"):
             old.unlink()
-        for p in (midi_out, pdf_out, wav_out, ab_mp3_out):
+        for p in (midi_out, pdf_out, wav_out, ab_mp3_out, ab_png_out):
             p.unlink(missing_ok=True)
         outputs = [str(png_out), str(midi_out), str(pdf_out)]
     if src.resolve() != mscz_out.resolve():
@@ -112,6 +114,7 @@ def main() -> int:
         json.dump(job, tf, indent=2)
         job_path = Path(tf.name)
 
+    ms_env = mscore_env()
     try:
         # Always pass -r <dpi> (default 150) so macOS MuseScore 4 doesn't write 9924x14028 PNGs.
         # Keep audio exports (WAV/MP3) out of the -j batch because MuseScore 4.7.x can SIGSEGV
@@ -120,13 +123,22 @@ def main() -> int:
             [str(mscore_bin), "-r", str(args.dpi), "-j", str(job_path)],
             capture_output=True,
             text=True,
+            env=ms_env,
+            timeout=120,
         )
+    except subprocess.TimeoutExpired:
+        emit_error(
+            "MuseScore CLI batch render timed out after 120s.",
+            hint="Check for corrupted MusicXML or a blocked GUI dialog (on headless Linux ensure QT_QPA_PLATFORM=offscreen).",
+            as_json=args.json,
+        )
+        return 1
     finally:
         job_path.unlink(missing_ok=True)
 
     # Note: MuseScore 4.7.x on macOS can exit with SIGABRT during Qt static teardown
     # *after* flushing every batch file cleanly. Always verify output artifacts directly.
-    pages = sorted(renders_dir.glob(f"{stem}*.png"))
+    pages = sorted(renders_dir.glob(f"{stem}-*.png"))
     missing = []
     if not mscz_out.exists() or mscz_out.stat().st_size == 0:
         missing.append(str(mscz_out))
@@ -150,7 +162,16 @@ def main() -> int:
     if not args.no_wav:
         if wav_out.exists():
             wav_out.unlink()
-        subprocess.run([str(mscore_bin), "-o", str(wav_out), str(wav_source)], capture_output=True, text=True)
+        try:
+            subprocess.run(
+                [str(mscore_bin), "-o", str(wav_out), str(wav_source)],
+                capture_output=True,
+                text=True,
+                env=ms_env,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            pass
         if not wav_out.exists() or wav_out.stat().st_size == 0:
             # Graceful fallback: synthesize rendered MIDI via pretty_midi so closed-loop verification still works
             try:
@@ -166,7 +187,16 @@ def main() -> int:
     if args.mp3:
         if mp3_out.exists():
             mp3_out.unlink()
-        subprocess.run([str(mscore_bin), "-o", str(mp3_out), str(wav_source)], capture_output=True, text=True)
+        try:
+            subprocess.run(
+                [str(mscore_bin), "-o", str(mp3_out), str(wav_source)],
+                capture_output=True,
+                text=True,
+                env=ms_env,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            pass
 
     # Generate compact opening A/B audition MP3 (original opening -> 0.4s pause -> rendered opening)
     # so agents & critics can audition groove, meter, capo, and playback truth directly before shipping.
@@ -213,6 +243,20 @@ def main() -> int:
                             seg_r = (arr / peak) * 0.85
                     gap = np.zeros(int(0.4 * target_sr), dtype=np.float32)
                     ab_wave = np.concatenate([seg_o.astype(np.float32), gap, seg_r.astype(np.float32)])
+                    try:
+                        from opening_overlay import bar_times_from_quantized, write_opening_overlay
+
+                        bars = (
+                            bar_times_from_quantized(json.loads(quant_path.read_text(encoding="utf-8")))
+                            if quant_path.exists()
+                            else []
+                        )
+                        write_opening_overlay(
+                            seg_o, seg_r, target_sr, ab_png_out, bar_times=bars,
+                            title=f"{stem}: opening {dur_s:.1f}s (bar lines = transcription grid on the original)",
+                        )
+                    except Exception as exc:  # the overlay is an aid; never fail the render over it
+                        print(f"WARN: opening overlay not written: {exc}", file=sys.stderr)
                     ab_tmp_wav = renders_dir / f".{stem}_opening_ab_tmp.wav"
                     sf.write(str(ab_tmp_wav), ab_wave, target_sr)
                     res_ab = subprocess.run(
@@ -231,6 +275,7 @@ def main() -> int:
                         ],
                         capture_output=True,
                         text=True,
+                        timeout=60,
                     )
                     if ab_tmp_wav.exists():
                         ab_tmp_wav.unlink()
@@ -249,12 +294,17 @@ def main() -> int:
         manifest["artifacts"]["rendered_wav"] = str(wav_out.relative_to(bundle))
     if not args.audio_only and ab_mp3_out.exists():
         manifest["artifacts"]["opening_ab_mp3"] = str(ab_mp3_out.relative_to(bundle))
+    if not args.audio_only and ab_png_out.exists():
+        manifest["artifacts"]["opening_ab_png"] = str(ab_png_out.relative_to(bundle))
     if args.mp3 and mp3_out.exists():
         manifest["artifacts"]["rendered_mp3"] = str(mp3_out.relative_to(bundle))
     if src == mscz_out.resolve() and args.export_xml and xml_out.exists():
         manifest["live_mcp"]["handoff_active"] = True
         manifest["live_mcp"]["source_of_truth"] = "mscz"
         manifest["live_mcp"]["last_exported_xml_at"] = utc_now_iso()
+    if not args.audio_only and pages:
+        # PNG pages + opening A/B now reflect this score; audio-only trial renders leave them stale.
+        manifest["full_render_inputs"] = score_inputs(bundle)
     manifest.pop("render_evidence", None)
     if src == xml_out.resolve() or (src == mscz_out.resolve() and args.export_xml):
         manifest["render_evidence"] = render_evidence(bundle)
@@ -275,6 +325,7 @@ def main() -> int:
         "midi": str(midi_out),
         "wav": str(wav_out) if (not args.no_wav and wav_out.exists()) else None,
         "opening_ab_mp3": None if args.audio_only else (str(ab_mp3_out) if ab_mp3_out.exists() else None),
+        "opening_ab_png": None if args.audio_only else (str(ab_png_out) if ab_png_out.exists() else None),
         "mp3": str(mp3_out) if (args.mp3 and mp3_out.exists()) else None,
         "exported_xml": str(xml_out) if (args.export_xml and xml_out.exists()) else None,
     }
@@ -289,6 +340,8 @@ def main() -> int:
             print(f"Rendered WAV:         {wav_out}")
         if payload["opening_ab_mp3"]:
             print(f"Opening A/B Audition: {ab_mp3_out}")
+        if payload["opening_ab_png"]:
+            print(f"Opening A/B Overlay:  {ab_png_out}")
         if payload["mp3"]:
             print(f"Rendered MP3:         {mp3_out}")
         if payload["exported_xml"]:

@@ -1033,13 +1033,48 @@ def audit_audio_roundtrip(
     }
 
 
+def compact_verification(report: dict[str, Any], report_path: Path) -> dict[str, Any]:
+    """Agent-facing summary of verification_report.json (statuses, errors, headline metrics, worst bars)."""
+
+    def section(name: str) -> dict[str, Any]:
+        sec = report.get(name) or {}
+        return {
+            "status": sec.get("status"),
+            "errors": list(sec.get("errors") or [])[:8],
+            "warnings": list(sec.get("warnings") or [])[:8],
+        }
+
+    audio = report.get("audio_roundtrip") or {}
+    summary = dict(audio.get("summary") or {})
+    worst = summary.pop("worst_measures", None) or []
+    return {
+        "status": report.get("status"),
+        "bundle": report.get("bundle"),
+        "report_path": str(report_path),
+        "musicxml": section("musicxml"),
+        "midi_alignment": section("midi_alignment"),
+        "audio_roundtrip": {
+            **section("audio_roundtrip"),
+            "summary": {k: v for k, v in summary.items() if not isinstance(v, (list, dict)) or k == "flagged_measures"},
+            "worst_measures": [
+                {k: w.get(k) for k in ("measure", "pitch_exact", "chroma", "bass", "reasons", "top_residuals")}
+                for w in worst[:5]
+            ],
+        },
+        "evidence": {
+            k: (report.get("evidence") or {}).get(k) for k in ("render_current", "extraction_source_current")
+        },
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Closed-loop structural, MIDI, and DTW pitch-exact audio verifier")
     parser.add_argument("bundle", help="Path to transcriptions/<slug>")
     parser.add_argument("--chroma-threshold", type=float, default=0.65, help="Flag bars below this chroma cosine (default: 0.65)")
     parser.add_argument("--pitch-threshold", type=float, default=0.62, help="Flag bars below this 60-bin pitch-exact cosine (default: 0.62)")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON report to stdout")
+    parser.add_argument("--json", action="store_true", help="Emit a compact JSON summary to stdout (full report is saved to disk)")
+    parser.add_argument("--full", action="store_true", help="With --json, emit the full report including per-measure data")
     args = parser.parse_args()
 
     bundle = Path(args.bundle).resolve()
@@ -1126,7 +1161,7 @@ def main() -> int:
     save_manifest(bundle, manifest)
 
     if args.json:
-        emit_json(report)
+        emit_json(report if args.full else compact_verification(report, report_path))
     else:
         print(f"=== Score Verification Report: {stem} [{overall.upper()}] ===")
         print(f"1. MusicXML Engraving:  {xml_audit['status'].upper()} | {xml_audit.get('stats', {})}")

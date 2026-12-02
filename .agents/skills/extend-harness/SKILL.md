@@ -1,42 +1,41 @@
 ---
 name: extend-harness
-description: Research specialized SOTA audio/MIDI/engraving tools, ideate better algorithms for unfamiliar instruments or genres, and graduate reusable backends, instrument profiles, layouts, or verifiers permanently into tools/ and tests/.
+description: Use when the built-in tools are fundamentally not good enough for an instrument, genre or notation idiom (weak verification on clean audio, a specialist model exists, missing MusicXML features) and the harness itself should gain a backend, profile, layout or verifier - on a branch, gated by tests and a no-regression benchmark.
 ---
 
-# Extend Harness Skill (Research, Ideate & Grow the Toolkit)
+# Extend the Harness
 
-The built-in tools in `tools/` (`polyphonic` Basic Pitch, `monophonic` pYIN, `percussion` 3-band onset classifier, and 8 MusicXML layouts) are a **starting toolkit, not a ceiling**.
+The built-in backends (Basic Pitch, SwiftF0/pYIN, the percussion classifier) and 8 layouts are a starting toolkit. When a recording needs more, improve the harness permanently, but never mid-transcription just to make the current piece pass. A change tuned to one recording that quietly regresses the others is worse than no change.
 
-Whenever a user drops in a challenging or unfamiliar recording — e.g., an Irish tin whistle with rapid cuts/rolls, a jazz drum kit with ghost notes and brushes, virtuosic classical piano, a vocal harmony arrangement, transposing brass, microtonal music, or a dense band mix — **you are explicitly encouraged to research, ideate, and expand the harness** so it does the job properly and becomes permanently better for future pieces.
+## When it is worth it
 
-## 1. When to Pause and Research Better Tooling
+- Verification stays weak on a clean recording after upstream fixes (`./th verify` pitch-exact or onset metrics low; A/B clips clearly wrong).
+- A specialist clearly beats the generalist:
+  - solo piano: `transkun`, ByteDance piano transcription
+  - monophonic winds/strings/voice: `RMVPE`, `torchcrepe`
+  - drums: `ADTOF`, madmom/Omnizart drum models, `htdemucs_ft` drum stem + clustering
+  - mixes: `audio-separator` (BS-RoFormer, Mel-Band RoFormer), `htdemucs_6s`
+  - multi-instrument: `MT3` / `YourMT3+`
+- The notation needs MusicXML idioms `build_score.py` doesn't emit yet: grace notes, ornaments, slides/hammer-ons, lyrics, transposing parts, tuplets.
 
-Stop and evaluate external or custom tooling BEFORE forcing a suboptimal built-in tool when:
-- **Built-in verification scores are weak** (e.g., `pitch_exact_similarity < 0.72`, `onset_similarity < 0.45`, or obvious musical artifacts in `inspect/` A/B WAV slices).
-- **The instrument has specialized SOTA models** that materially outperform generalists:
-  - **Solo piano:** `transkun`, ByteDance `piano_transcription_inference` (Kong et al.) — much higher fidelity on sustain pedal, soft inner voices, and dense chords than Basic Pitch.
-  - **Monophonic winds, strings & vocals (tin whistle, flute, fiddle, sax, voice):** `RMVPE`, `torchcrepe` / `crepe`, `swift-f0`, or `essentia` — cleaner F0 tracking on breathy/ornamented or ultra-high registers than `librosa.pyin`.
-  - **Drum kits & complex percussion:** `ADTOF`, `madmom` RNN drum transcription, `Omnizart` drum module, or Demucs `htdemucs_ft` drum stem + custom onset/timbre clustering (for ghost notes, rimshots, rides, multi-tom fills).
-  - **Tough multi-instrument mixes:** `audio-separator` (`BS-RoFormer`, `Mel-Band RoFormer`), `htdemucs_6s` (dedicated 6-stem guitar/piano separation!).
-  - **Complex polyphonic/multi-instrument transcription:** Google Magenta `MT3` / `YourMT3+`.
-  - **Video fretboard / hand tracking:** `mediapipe` Hands + neck-line homography as a position prior for `assign_guitar_frets_viterbi`.
-- **The notation requires richer MusicXML idioms** not yet emitted by `build_score.py`:
-  - Ornaments (`<grace/>`, `<ornaments><mordent/>`, `<trill-mark/>`), guitar techniques (`<hammer-on>`, `<pull-off>`, `<slide>`), chord symbols (`<harmony>`), lyrics (`<lyric>`), transposing parts (Bb trumpet, Eb alto sax), tuplets (triplets/quintuplets), or multi-part ensemble scores.
+## Process
 
-## 2. How to Ideate & Evaluate Cleanly
+1. **Ask the user first** (it changes their toolchain), then **work on a branch or worktree**, never on top of an in-progress transcription.
+2. **Baseline:** `./th benchmark --save transcriptions/_benchmark_baseline.json` (or reuse a recent one).
+3. **Search before writing heuristics:** look for maintained open-source Python/ONNX/PyTorch tools that run on CPU / Apple Silicon.
+4. **Prototype against metrics,** not impressions: `./th verify`, A/B clips from `./th inspect`, and the synthetic known-answer fixtures (`tools/synth_fixture.py` plus `./th eval --truth`).
+5. **Graduate cleanly** (table below), with at least one deterministic test.
+6. **Gate:** `tools/.venv/bin/pytest` passes, and `./th benchmark --rerun verify --compare transcriptions/_benchmark_baseline.json --fail-on-regression` exits 0. Record a short ADR in `docs/DECISIONS.md` with the measured before/after.
 
-1. **Search first:** Check current open-source Python/ONNX/PyTorch audio MIR tools (and Apple Silicon / CPU compatibility) before writing brittle heuristics from scratch.
-2. **Prototype against a real metric:** Never adopt a new tool on vibes alone — benchmark it against the current baseline using `tools/verify_score.py` (`pitch_exact_similarity`, `onset_similarity`, `bass_similarity`) and A/B audio inspection (`tools/inspect_measures.py`).
-3. **Keep `tools/.venv` healthy:** Add heavy/specialized models as **optional extras** in `tools/pyproject.toml` (like `stems`, `piano`, `drums`, `pitch`) so the core lightweight install stays fast and reliable while specialized tools are one `uv sync --extra <group>` away.
+Heavy models go in **optional extras** in `tools/pyproject.toml` so the core install stays small. Pin model revisions (see `fingering_model.MODEL_REVISION`).
 
-## 3. Clean Extension Seams in This Repo
+## Extension seams
 
-When an experiment pays off, **graduate it cleanly into the harness** instead of leaving one-off scripts inside a transcription folder:
-
-| Extension Type | Where to Add It | Contract |
+| Extension | Where | Contract |
 | --- | --- | --- |
-| **New instrument profile** | `INSTRUMENT_PROFILES` in `tools/music_theory.py` | Define `display_name`, `abbr`, `sound`, `midi_program`, `default_backend`, `default_layout`, `midi_range`, `clef`. |
-| **New extraction backend** | `tools/backends.py` (`BACKENDS` dict) + `VALID_BACKENDS` in `tools/manifest.py` | Return `(raw_notes, pretty_midi_obj, backend_stats)` using the canonical note dict schema. |
-| **New notation layout / idiom** | `tools/build_score.py` + `VALID_LAYOUTS` in `tools/manifest.py` | Emit valid MusicXML 4.0 passing `audit_musicxml` + `music21.converter.parse`. |
-| **New verifier metric** | `tools/verify_score.py` | Return structured JSON + per-measure scores so `inspect_measures.py` and `patch_score.py try-patch` work automatically. |
-| **Tests & documentation** | `tests/` + `docs/DECISIONS.md` (short ADR) | Add at least one deterministic `pytest` test and run `tools/.venv/bin/pytest -v tests/`. |
+| Instrument profile | `INSTRUMENT_PROFILES` in `tools/music_theory.py` | `display_name`, `abbr`, `sound`, `midi_program`, `default_backend`, `default_layout`, `midi_range`, `clef` |
+| Extraction backend | `BACKENDS` in `tools/backends.py` + `VALID_BACKENDS` in `tools/manifest.py` | Return `(raw_notes, pretty_midi_obj, backend_stats)` in the canonical note schema |
+| Layout / idiom | `tools/build_score.py` + `VALID_LAYOUTS` | Valid MusicXML 4.0 that passes `audit_musicxml` and `music21` parsing |
+| Verifier metric | `tools/verify_score.py` | Structured JSON + per-measure scores (so `inspect` and `try-patch` work) |
+| Delivery policy | `tools/policy.py` only | Thresholds, verdicts, remediation commands; never duplicated in docs |
+| Known-answer fixture | `FIXTURES` in `tools/synth_fixture.py` | Melody + meter + key; used by the e2e test and `evals/` |

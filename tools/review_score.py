@@ -49,12 +49,20 @@ from music_theory import (
     resolve_tuning,
 )
 from score_ir import apply_patches, diff_sections, load_patches, simplify_strum_measures
-from verification_evidence import fingerprint, verification_is_current
+from verification_evidence import (
+    audition_evidence,
+    preflight_inputs,
+    review_evidence,
+    verification_is_current,
+)
 
-DEFAULT_SHIP_THRESHOLD = 85.0
-DEFAULT_MAX_PASSES = 2
-DEFAULT_MIN_GAIN = 3.0
-DEFAULT_TOP_ACTIONS = 5
+import policy
+from policy import evaluate_stop_gate  # noqa: F401  (re-exported; the stop gate lives in policy.py)
+
+DEFAULT_SHIP_THRESHOLD = policy.SHIP_THRESHOLD
+DEFAULT_MAX_PASSES = policy.MAX_PASSES
+DEFAULT_MIN_GAIN = policy.MIN_GAIN
+DEFAULT_TOP_ACTIONS = policy.TOP_ACTIONS
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 FRETTED_LAYOUTS = {"guitar-linked-tab", "guitar-standard", "guitar-tab", "bass-tab"}
@@ -1445,7 +1453,7 @@ def _audit_audio_fidelity(
     mean_onset = summ.get("mean_onset_similarity")
     if mean_onset is not None:
         onset_val = float(mean_onset)
-        if onset_val < 0.50:
+        if onset_val < policy.MIN_ONSET_SIMILARITY:
             sev = "high" if onset_val < 0.40 else "medium"
             pen = 5.0 if sev == "high" else 3.0
             findings.append(
@@ -1463,7 +1471,7 @@ def _audit_audio_fidelity(
             )
 
     dtw_gap = summ.get("dtw_vs_linear_gap")
-    if dtw_gap is not None and float(dtw_gap) > 0.14:
+    if dtw_gap is not None and float(dtw_gap) > policy.MAX_DTW_LINEAR_GAP:
         gap_val = float(dtw_gap)
         sev = "high" if gap_val > 0.20 else "medium"
         pen = 5.0 if sev == "high" else 3.0
@@ -1575,6 +1583,9 @@ UPSTREAM_BLOCKER_CODES = {
     "audio_evidence_missing",
     "low_onset_alignment",
     "tempo_drift_masked_by_dtw",
+    "unconfirmed_meter_mismatch",
+    "ambiguous_meter",
+    "unconfirmed_tuning_mismatch",
 }
 
 
@@ -1583,170 +1594,106 @@ def _upstream_blockers(findings: list[dict[str, Any]]) -> list[str]:
     return [str(f["code"]) for f in findings if f.get("code") in UPSTREAM_BLOCKER_CODES]
 
 
-def evaluate_stop_gate(
-    total_score: float,
-    high_count: int,
-    medium_count: int,
-    has_hard_failure: bool,
-    refinement_passes_used: int,
-    max_passes: int,
-    delta_from_previous: float | None,
-    ship_threshold: float,
-    min_gain: float,
-    has_unplayable_clutter: bool = False,
-    upstream_blockers: list[str] | None = None,
-) -> dict[str, Any]:
-    """Deterministic anti-spiral stop decision."""
-    passes_remaining = max(0, max_passes - refinement_passes_used)
+def _blocker_details(findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """Code -> suggested value (e.g. meter/tuning) for templated remediation commands."""
+    out: dict[str, Any] = {}
+    for f in findings:
+        det = f.get("details") or {}
+        if f.get("code") in UPSTREAM_BLOCKER_CODES and ("suggested" in det or "configured" in det):
+            out.setdefault(str(f["code"]), {k: det[k] for k in ("suggested", "configured") if k in det})
+    return out
 
-    if upstream_blockers:
-        return {
-            "verdict": "block_reextract",
-            "should_stop": True,
-            "stop_reason": "upstream_blocker",
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": passes_remaining,
-            "message": (
-                f"STOP & BLOCK (UPSTREAM) — {', '.join(sorted(set(upstream_blockers)))}: the deliverable is wrong "
-                "regardless of bar-level polish. Fix extraction inputs before shipping."
-            ),
-        }
 
-    if has_unplayable_clutter:
-        return {
-            "verdict": "rearrange",
-            "should_stop": False,
-            "stop_reason": "unplayable_rearrange_required",
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": passes_remaining,
-            "message": (
-                "BLOCK (UNPLAYABLE) — Systemic rhythmic/sight-reading clutter cannot be fixed by single-note patches. "
-                "Rebuild with `tools/build_score.py <bundle> --style strum` (for strummy rhythm guitar) or re-extract on a 1/8 grid."
-            ),
-        }
+def _audit_unconfirmed_facts(analysis: dict[str, Any], manifest: dict[str, Any], layout: str) -> list[dict[str, Any]]:
+    """Block when a defaulted/unknown intake fact is contradicted by decisive audio evidence.
 
-    if has_hard_failure and refinement_passes_used < max_passes:
-        return {
-            "verdict": "improve",
-            "should_stop": False,
-            "stop_reason": None,
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": passes_remaining,
-            "message": (
-                f"IMPROVE — Hard MusicXML/MIDI verification failure must be resolved "
-                f"({passes_remaining} polish pass(es) remaining)."
-            ),
-        }
-    if has_hard_failure:
-        return {
-            "verdict": "block_reextract",
-            "should_stop": True,
-            "stop_reason": "verification_failed",
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": passes_remaining,
-            "message": "Resolve the failed MusicXML or MIDI verification before delivery.",
-        }
+    User-confirmed facts and agent overrides only produce extraction warnings (never a block), so the
+    agent always has an exit: re-extract with the suggested value, or pass the current value explicitly
+    (`th extract <bundle> --meter 4/4`) to record an `agent_override`.
+    """
+    findings: list[dict[str, Any]] = []
+    prov = manifest.get("provenance") or {}
+    mus = manifest.get("musical") or {}
 
-    if total_score >= ship_threshold and high_count == 0:
-        return {
-            "verdict": "ship",
-            "should_stop": True,
-            "stop_reason": "threshold_met",
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": passes_remaining,
-            "message": (
-                f"STOP (SHIP) — Rubric score {total_score:.1f}/100 meets threshold "
-                f"(>= {ship_threshold:.0f}) with 0 high-severity issues. Deliver to user."
-            ),
-        }
+    meter = str(analysis.get("meter") or mus.get("meter") or "")
+    if meter and prov.get("meter", policy.DEFAULT) in policy.UNCONFIRMED_PROVENANCE:
+        votes: list[tuple[str, str]] = []
+        pulse = analysis.get("pulse_meter_suggestion") or {}
+        if pulse.get("meter") and pulse["meter"] != meter:
+            votes.append((str(pulse["meter"]), "beat pulse"))
+        cands = analysis.get("meter_candidates") or []
+        margin = None
+        # Nobody stated this meter, so a default must not win a near tie: any disagreement forces a decision.
+        if len(cands) >= 2 and cands[0].get("meter") != meter:
+            margin = float(cands[0].get("score", 0)) - float(cands[1].get("score", 0))
+            votes.append((str(cands[0]["meter"]), "harmonic/accent periodicity"))
+        suggestions = {v for v, _ in votes}
+        if len(suggestions) == 1:
+            suggested = next(iter(suggestions))
+            strength = "weakly " if (margin is not None and margin < 0.08 and len(votes) == 1) else ""
+            findings.append(
+                _finding(
+                    "structural_consistency",
+                    "unconfirmed_meter_mismatch",
+                    "high",
+                    None,
+                    None,
+                    f"Meter {meter} was never confirmed ({prov.get('meter', policy.DEFAULT)}) and "
+                    f"{' + '.join(src for _, src in votes)} {strength}favor {suggested}.",
+                    f"Re-extract with `--meter {suggested}`, or pass `--meter {meter}` explicitly if you have "
+                    "checked and the evidence is wrong.",
+                    6.0,
+                    details={"configured": meter, "suggested": suggested, "evidence": [s for _, s in votes]},
+                )
+            )
+        elif len(suggestions) > 1:
+            findings.append(
+                _finding(
+                    "structural_consistency",
+                    "ambiguous_meter",
+                    "high",
+                    None,
+                    None,
+                    f"Meter {meter} was never confirmed and the evidence disagrees ({', '.join(sorted(suggestions))}).",
+                    "Ask the user for the meter, or audition the opening and pass `--meter` explicitly.",
+                    2.0,
+                    details={"configured": meter, "candidates": sorted(suggestions)},
+                )
+            )
 
-    if refinement_passes_used >= max_passes:
-        if total_score < 72.0 or high_count >= 2:
-            return {
-                "verdict": "block_reextract",
-                "should_stop": True,
-                "stop_reason": "max_passes_reached",
-                "passes_used": refinement_passes_used,
-                "max_passes": max_passes,
-                "passes_remaining": 0,
-                "message": (
-                    f"STOP & BLOCK (LOW QUALITY) — Score {total_score:.1f}/100 ({high_count} high) remains below "
-                    f"acceptable quality (72.0) after {refinement_passes_used}/{max_passes} polish passes. "
-                    "Do NOT ship; fix upstream extraction (take trim, tempo/grid, key, or backend) before re-running."
-                ),
-            }
-        return {
-            "verdict": "stop_budget",
-            "should_stop": True,
-            "stop_reason": "max_passes_reached",
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": 0,
-            "message": (
-                f"STOP (BUDGET) — {refinement_passes_used}/{max_passes} polish passes completed. "
-                "Stop here to avoid a recursive spiral and deliver score with remaining notes."
-            ),
-        }
-
-    if delta_from_previous is not None and delta_from_previous < min_gain:
-        if total_score < 72.0 or high_count >= 2:
-            return {
-                "verdict": "block_reextract",
-                "should_stop": True,
-                "stop_reason": "diminishing_returns",
-                "passes_used": refinement_passes_used,
-                "max_passes": max_passes,
-                "passes_remaining": passes_remaining,
-                "message": (
-                    f"STOP & BLOCK (LOW QUALITY) — Last pass gained {delta_from_previous:+.1f} pts at {total_score:.1f}/100 "
-                    f"({high_count} high). Patching cannot fix upstream extraction issues; do NOT ship — re-extract."
-                ),
-            }
-        return {
-            "verdict": "stop_diminishing_returns",
-            "should_stop": True,
-            "stop_reason": "diminishing_returns",
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": passes_remaining,
-            "message": (
-                f"STOP (DIMINISHING RETURNS) — Last pass gained {delta_from_previous:+.1f} pts "
-                f"(< +{min_gain:.1f} minimum). Further tweaks risk over-fitting; deliver as-is."
-            ),
-        }
-
-    if high_count == 0 and medium_count == 0:
-        return {
-            "verdict": "ship",
-            "should_stop": True,
-            "stop_reason": "only_low_severity",
-            "passes_used": refinement_passes_used,
-            "max_passes": max_passes,
-            "passes_remaining": passes_remaining,
-            "message": (
-                f"STOP (SHIP) — Score {total_score:.1f}/100 has only minor low-severity notes left. "
-                "Not worth another pass; deliver to user."
-            ),
-        }
-
-    return {
-        "verdict": "improve",
-        "should_stop": False,
-        "stop_reason": None,
-        "passes_used": refinement_passes_used,
-        "max_passes": max_passes,
-        "passes_remaining": passes_remaining,
-        "message": (
-            f"IMPROVE — Score {total_score:.1f}/100 ({high_count} high, {medium_count} medium). "
-            f"Address up to {DEFAULT_TOP_ACTIONS} top action(s) via patch_score.py try-patch, "
-            f"then re-run review_score.py ({passes_remaining} polish pass(es) remaining)."
-        ),
-    }
+    tuning = str(analysis.get("tuning") or mus.get("tuning") or "")
+    if (
+        tuning
+        and layout in FRETTED_LAYOUTS
+        and prov.get("tuning", policy.DEFAULT) in policy.UNCONFIRMED_PROVENANCE
+    ):
+        tc = analysis.get("tuning_candidates") or []
+        cur = next((t for t in tc if t.get("tuning") == tuning), None)
+        ambiguous = [t["tuning"] for t in tc if t.get("ambiguous_with_best")]
+        if (
+            len(tc) >= 2
+            and cur is not None
+            and tc[0].get("tuning") != tuning
+            and float(cur.get("score", 0)) - float(tc[0].get("score", 0)) >= 0.25
+            and len(ambiguous) < 2
+        ):
+            suggested = str(tc[0]["tuning"])
+            findings.append(
+                _finding(
+                    "playability_idiom",
+                    "unconfirmed_tuning_mismatch",
+                    "high",
+                    None,
+                    None,
+                    f"Tuning {tuning} was never confirmed ({prov.get('tuning', policy.DEFAULT)}) and {suggested} "
+                    "plays these notes much more naturally.",
+                    f"Check the video or ask the player, then re-extract with `--tuning {suggested}` (or pass "
+                    f"`--tuning {tuning}` explicitly to keep it).",
+                    6.0,
+                    details={"configured": tuning, "suggested": suggested},
+                )
+            )
+    return findings
 
 
 def review_score_data(
@@ -1799,7 +1746,7 @@ def review_score_data(
     }
     total_score = round(s_pitch + s_rhythm + s_play + s_struct + s_audio, 1)
 
-    all_findings = f_pitch + f_rhythm + f_play + f_struct + f_audio
+    all_findings = f_pitch + f_rhythm + f_play + f_struct + f_audio + _audit_unconfirmed_facts(analysis, manifest, layout)
     all_findings.sort(
         key=lambda f: (
             SEVERITY_ORDER.get(str(f["severity"]), 3),
@@ -1854,6 +1801,8 @@ def review_score_data(
             "low": low_count,
         },
         "stop_gate": stop_gate,
+        "upstream_blockers": _upstream_blockers(all_findings),
+        "blocker_details": _blocker_details(all_findings),
         "top_actions": top_actions,
         "findings": all_findings,
     }
@@ -1892,7 +1841,7 @@ def pre_engrave_review(
     )
     s_struct, f_struct = _audit_structural_consistency(quant_data, manifest)
 
-    all_findings = f_pitch + f_rhythm + f_play + f_struct
+    all_findings = f_pitch + f_rhythm + f_play + f_struct + _audit_unconfirmed_facts(analysis, manifest, layout)
     all_findings.sort(
         key=lambda f: (
             SEVERITY_ORDER.get(str(f["severity"]), 3),
@@ -1913,7 +1862,7 @@ def pre_engrave_review(
         verdict = "rearrange"
         message = (
             "BLOCK (PRE-ENGRAVE REARRANGE): Systemic 16th-note strum-shatter detected before engraving. "
-            "Build with `build_score.py --style strum` or re-extract with `--subdivision 8`."
+            "Build with `th build <bundle> --style strum` or re-extract with `--subdivision 8`."
         )
     elif upstream_blockers:
         verdict = "block_reextract"
@@ -1940,6 +1889,7 @@ def pre_engrave_review(
         "should_block": verdict in ("rearrange", "block_reextract"),
         "message": message,
         "upstream_blockers": upstream_blockers,
+        "blocker_details": _blocker_details(all_findings),
         "diagnostic_warnings": diag_warnings,
         "counts": {"total": len(all_findings), "high": high_count, "medium": medium_count, "low": low_count},
         "dimensions": {
@@ -2014,6 +1964,27 @@ def _update_review_history(
     return refinement_passes_used, delta, history
 
 
+def compact_review(report: dict[str, Any], bundle: Path) -> dict[str, Any]:
+    """Agent-facing summary: verdict, scores, and top actions; the full report stays on disk."""
+    return {
+        "bundle": str(bundle),
+        "report_path": str(bundle / "renders" / "score_review.json"),
+        "total_score": report["total_score"],
+        "delta_from_previous": report.get("delta_from_previous"),
+        "stop_gate": report["stop_gate"],
+        "counts": report["counts"],
+        "dimensions": {k: v["score"] for k, v in report["dimensions"].items()},
+        "upstream_blockers": report.get("upstream_blockers", []),
+        "blocker_details": report.get("blocker_details", {}),
+        "opening_auditioned": report.get("opening_auditioned"),
+        "opening_auditioned_by": report.get("opening_auditioned_by"),
+        "top_actions": [
+            {k: a.get(k) for k in ("severity", "code", "measure", "slot", "summary", "suggested_action")}
+            for a in report.get("top_actions", [])
+        ],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Inspect a produced score for musical/notation weirdness using a 5-dimension rubric with anti-spiral guardrails"
@@ -2031,7 +2002,19 @@ def main() -> int:
         help="Fast Stage 2.5 extraction preflight gate over quantized_measures.json before MuseScore runs (does not consume polish passes)",
     )
     parser.add_argument("--auditioned", action="store_true", help="Record a successful review of the current opening A/B")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON report to stdout")
+    parser.add_argument(
+        "--auditioned-by",
+        choices=("agent", "human", "visual_fallback"),
+        default=None,
+        help="Who auditioned the current opening A/B (implies --auditioned; use 'human' or 'visual_fallback' in text-only harnesses)",
+    )
+    parser.add_argument(
+        "--audition-notes",
+        default="",
+        help="Required with --auditioned/--auditioned-by: what was checked and found (quote the user for human auditions)",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit a compact JSON summary to stdout (full report is saved to disk)")
+    parser.add_argument("--full", action="store_true", help="With --json, emit the full report including every finding")
     args = parser.parse_args()
 
     bundle = Path(args.bundle).resolve()
@@ -2056,8 +2039,22 @@ def main() -> int:
     if args.pre_engrave:
         pre = pre_engrave_review(patched_data, manifest, top_k=args.top_k)
         pre["bundle"] = str(bundle)
+        if not args.no_record:
+            record = {
+                "verdict": pre["verdict"],
+                "should_block": pre["should_block"],
+                "upstream_blockers": pre["upstream_blockers"],
+                "blocker_details": pre["blocker_details"],
+                "pre_engrave_score": pre["pre_engrave_score"],
+                "counts": pre["counts"],
+                "recorded_at": utc_now_iso(),
+                "inputs": preflight_inputs(bundle, manifest),
+            }
+            (bundle / "extracted" / "preflight.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            manifest["artifacts"]["preflight"] = "extracted/preflight.json"
+            save_manifest(bundle, manifest)
         if args.json:
-            emit_json(pre)
+            emit_json(pre if args.full else {k: v for k, v in pre.items() if k != "findings"})
         else:
             print(f"=== Extraction Preflight Gate (--pre-engrave): {stem} ===")
             print(f"Pre-Engrave Score: {pre['pre_engrave_score']:.1f} / 80.0 | Verdict: {pre['verdict'].upper()}")
@@ -2084,16 +2081,33 @@ def main() -> int:
     ):
         ver_report = None
 
-    opening_hash = fingerprint(bundle / "renders" / f"{stem}_opening_ab.mp3")
-    audition_evidence = (
-        {"opening_sha256": opening_hash, "verification_sha256": fingerprint(ver_path)}
-        if opening_hash and ver_report else None
-    )
-    if args.auditioned:
-        if not audition_evidence or args.no_record:
-            emit_error("A current opening A/B and verification report are required to record audition.", as_json=args.json)
+    current_audition = audition_evidence(bundle) if ver_report else None
+    record_audition = bool(args.auditioned or args.auditioned_by)
+    if record_audition:
+        by = args.auditioned_by or "agent"
+        notes = (args.audition_notes or "").strip()
+        problem = None
+        if not current_audition or args.no_record:
+            problem = "A current opening A/B (`th render`) and verification report (`th verify`) are required to record an audition."
+        elif len(notes) < policy.MIN_AUDITION_NOTE_CHARS:
+            problem = (
+                f"--audition-notes is required (>= {policy.MIN_AUDITION_NOTE_CHARS} chars): say what you checked "
+                "(meter, tempo, start offset, pitch/capo, groove) and what you found. For a human audition, quote the user."
+            )
+        elif by == "visual_fallback" and not current_audition.get("overlay_sha256"):
+            problem = (
+                f"visual_fallback needs renders/{stem}_opening_ab.png (onset + chroma overlay). Re-run `th render` "
+                "to generate it, then inspect the image before recording."
+            )
+        if problem:
+            emit_error(problem, as_json=args.json)
             return 1
-        manifest.setdefault("review", {})["audition"] = audition_evidence
+        manifest.setdefault("review", {})["audition"] = {
+            **current_audition,
+            "by": by,
+            "notes": notes,
+            "recorded_at": utc_now_iso(),
+        }
 
     score_hash = compute_stage_hash(
         [quant_path, patches_path, xml_path],
@@ -2182,17 +2196,16 @@ def main() -> int:
         upstream_blockers=_upstream_blockers(report["findings"]),
     )
     report["history"] = history
+    stored_audition = manifest.get("review", {}).get("audition") or {}
     report["opening_auditioned"] = bool(
-        audition_evidence and manifest.get("review", {}).get("audition") == audition_evidence
+        current_audition
+        and stored_audition.get("opening_sha256") == current_audition["opening_sha256"]
+        and stored_audition.get("verification_sha256") == current_audition["verification_sha256"]
     )
-    gate = report["stop_gate"]
-    if gate["verdict"] in ("ship", "stop_budget"):
-        if report["total_score"] < 75:
-            gate.update(verdict="block_reextract", stop_reason="below_critic_threshold",
-                        message="Score is below the 75-point minimum for delivery.")
-        elif not report["opening_auditioned"]:
-            gate.update(verdict="needs_audition", stop_reason="opening_not_auditioned",
-                        message="Listen to the current opening A/B and record the audition before delivery.")
+    report["opening_auditioned_by"] = stored_audition.get("by", "agent") if report["opening_auditioned"] else None
+    report["audition_notes"] = stored_audition.get("notes") if report["opening_auditioned"] else None
+    policy.apply_delivery_requirements(report["stop_gate"], report["total_score"], report["opening_auditioned"])
+    report["evidence"] = review_evidence(bundle)
 
     if not args.no_record:
         out_path = bundle / "renders" / "score_review.json"
@@ -2202,7 +2215,7 @@ def main() -> int:
         save_manifest(bundle, manifest)
 
     if args.json:
-        emit_json(report)
+        emit_json(report if args.full else compact_review(report, bundle))
     else:
         sg = report["stop_gate"]
         delta_s = f" ({delta:+.1f} vs prev)" if delta is not None else " (baseline)"

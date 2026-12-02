@@ -16,7 +16,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from manifest import emit_json, find_mscore_bin
+from manifest import emit_json, find_mscore_bin, mscore_env
 
 ROOT = TOOLS_DIR.parent
 PLUGIN_PATH = (
@@ -61,9 +61,12 @@ def main() -> int:
 
     mscore_bin = find_mscore_bin()
     if mscore_bin:
-        res = subprocess.run([str(mscore_bin), "--version"], capture_output=True, text=True)
-        ver = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr) else "installed"
-        record("OK", "MuseScore 4 CLI", f"{ver} ({mscore_bin})")
+        try:
+            res = subprocess.run([str(mscore_bin), "--version"], capture_output=True, text=True, env=mscore_env(), timeout=15)
+            ver = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr) else "installed"
+            record("OK", "MuseScore 4 CLI", f"{ver} ({mscore_bin})")
+        except subprocess.TimeoutExpired:
+            record("FAIL", "MuseScore 4 CLI", f"Timed out running --version ({mscore_bin})")
     else:
         record("FAIL", "MuseScore 4 CLI", "Not found (install MuseScore 4 or set MUSESCORE_BIN)")
 
@@ -74,6 +77,7 @@ def main() -> int:
             [str(venv_py), "-c", "import basic_pitch, librosa, pretty_midi, websockets, PIL; print('ok')"],
             capture_output=True,
             text=True,
+            timeout=30,
         )
         if check.returncode == 0:
             record("OK", "tools/.venv", f"Ready ({venv_py})")
@@ -87,7 +91,7 @@ def main() -> int:
             "'demucs': 'demucs', 'audio_separator': 'audio_separator', 'mediapipe': 'mediapipe', 'opencv': 'cv2'}; "
             "print(json.dumps({k: importlib.util.find_spec(v) is not None for k, v in mods.items()}))"
         )
-        probe = subprocess.run([str(venv_py), "-c", probe_code], capture_output=True, text=True)
+        probe = subprocess.run([str(venv_py), "-c", probe_code], capture_output=True, text=True, timeout=15)
         if probe.returncode == 0 and probe.stdout.strip():
             import json as _json
 
@@ -113,7 +117,7 @@ def main() -> int:
         str(Path.home() / ".local/bin/musescore-mcp") if (Path.home() / ".local/bin/musescore-mcp").exists() else None
     )
     if mcp_bin:
-        ver = subprocess.run([mcp_bin, "--version"], capture_output=True, text=True).stdout.strip()
+        ver = subprocess.run([mcp_bin, "--version"], capture_output=True, text=True, timeout=15).stdout.strip()
         record("OK", "musescore-mcp CLI", f"{ver} ({mcp_bin})")
     else:
         record("FAIL", "musescore-mcp CLI", "Not installed — run ./tools/setup.sh")

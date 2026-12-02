@@ -32,7 +32,6 @@ from typing import Any, Callable
 import librosa
 import numpy as np
 import pretty_midi
-import soundfile as sf
 from basic_pitch import ICASSP_2022_MODEL_PATH
 from basic_pitch.inference import predict
 from scipy.signal import butter, sosfiltfilt
@@ -568,7 +567,10 @@ def extract_external(
             "rmvpe": [executable, "-i", str(analysis_wav), "-o", str(contour)],
         }
         if backend != "midi":
-            result = subprocess.run(commands[backend], capture_output=True, text=True)
+            try:
+                result = subprocess.run(commands[backend], capture_output=True, text=True, timeout=600)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f"{backend} timed out after 600s.") from exc
             if result.returncode:
                 raise ValueError(f"{backend} failed ({result.returncode}): {(result.stderr or result.stdout)[-1200:]}")
         if backend == "rmvpe":

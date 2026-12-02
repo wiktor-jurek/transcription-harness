@@ -27,6 +27,9 @@ from functools import lru_cache
 from typing import Any
 
 MODEL_ID = "mylonasc/open-fret-tab"
+# Pinned Hugging Face commit: a moved `main` branch must not silently change fingerings.
+# Bump deliberately (and re-run `th benchmark --compare`) when adopting a new checkpoint.
+MODEL_REVISION = "b8edf84f4b76a8bc03bc1d78255c77364fba72eb"
 TICKS_PER_BEAT = 480
 _TAB_RE = re.compile(r"^TAB_(\d+)_(\d+)$")
 
@@ -38,8 +41,9 @@ def load_fingering_model(model_id: str = MODEL_ID) -> tuple[Any, Any] | None:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             from transformers import AutoTokenizer, T5ForConditionalGeneration
 
-            tok = AutoTokenizer.from_pretrained(model_id)
-            model = T5ForConditionalGeneration.from_pretrained(model_id)
+            revision = MODEL_REVISION if model_id == MODEL_ID else None
+            tok = AutoTokenizer.from_pretrained(model_id, revision=revision)
+            model = T5ForConditionalGeneration.from_pretrained(model_id, revision=revision)
         model.eval()
         return tok, model
     except Exception:

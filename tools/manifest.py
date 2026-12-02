@@ -10,9 +10,12 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import policy
 
 SCHEMA_VERSION = 1
 
@@ -75,13 +78,43 @@ def find_mscore_bin() -> Path | None:
     return None
 
 
+def mscore_env() -> dict[str, str]:
+    """Environment for headless MuseScore CLI execution (auto-sets QT_QPA_PLATFORM=offscreen on headless Linux)."""
+    env = os.environ.copy()
+    if (
+        sys.platform.startswith("linux")
+        and not env.get("DISPLAY")
+        and not env.get("WAYLAND_DISPLAY")
+        and not env.get("QT_QPA_PLATFORM")
+    ):
+        env["QT_QPA_PLATFORM"] = "offscreen"
+    return env
+
+
+def _hash_file_content(path: Path, max_full_bytes: int = 50 * 1024 * 1024) -> str:
+    """Fast content fingerprint: full SHA-256 up to 50 MiB, or size + head/tail 256 KiB for large media."""
+    st = path.stat()
+    size = st.st_size
+    h = hashlib.sha256()
+    h.update(f"{size}:".encode("utf-8"))
+    with path.open("rb") as fh:
+        if size <= max_full_bytes:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        else:
+            chunk_sz = 256 * 1024
+            h.update(fh.read(chunk_sz))
+            fh.seek(max(0, size - chunk_sz))
+            h.update(fh.read(chunk_sz))
+    return h.hexdigest()[:16]
+
+
 def compute_stage_hash(paths: list[Path], params: dict[str, Any]) -> str:
-    """Deterministic SHA-256 fingerprint over input file metadata and stage parameters."""
+    """Deterministic SHA-256 fingerprint over input file contents and stage parameters."""
     h = hashlib.sha256()
     for p in sorted(paths, key=lambda x: str(x)):
-        if p.exists():
-            st = p.stat()
-            h.update(f"{p.name}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
+        if p.exists() and p.is_file():
+            h.update(f"{p.name}:{_hash_file_content(p)}".encode("utf-8"))
         else:
             h.update(f"{p.name}:missing".encode("utf-8"))
     h.update(json.dumps(params, sort_keys=True, default=str).encode("utf-8"))
@@ -132,9 +165,9 @@ def default_manifest(
             "last_exported_xml_at": None,
         },
         "review": {
-            "max_passes": 2,
-            "ship_threshold": 85.0,
-            "min_gain": 3.0,
+            "max_passes": policy.MAX_PASSES,
+            "ship_threshold": policy.SHIP_THRESHOLD,
+            "min_gain": policy.MIN_GAIN,
             "passes_completed": 0,
             "history": [],
         },
@@ -269,10 +302,35 @@ def load_manifest(bundle: Path) -> dict[str, Any]:
 
 
 def save_manifest(bundle: Path, manifest: dict[str, Any]) -> Path:
+    """Atomically write transcriptions/<slug>/manifest.json via sibling temp file + os.replace."""
     manifest["schema_version"] = SCHEMA_VERSION
+    bundle.mkdir(parents=True, exist_ok=True)
     manifest_path = bundle / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(manifest, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".manifest.", suffix=".tmp", dir=str(bundle))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, manifest_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return manifest_path
+
+
+def append_run_log(bundle: Path, event: dict[str, Any]) -> Path:
+    """Append a single JSONL telemetry record to transcriptions/<slug>/run_log.jsonl."""
+    bundle.mkdir(parents=True, exist_ok=True)
+    log_path = bundle / "run_log.jsonl"
+    record = {"ts": utc_now_iso(), **event}
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, default=str) + "\n")
+    return log_path
 
 
 def parse_sections_arg(sections_str: str) -> dict[str, str]:
@@ -323,8 +381,8 @@ def render_intake_md(manifest: dict[str, Any], probe_text: str = "") -> str:
         f"- **Instrumentation:** {mus.get('instrument', 'acoustic-guitar')}",
         f"- **Mix Type:** `{mus.get('mix_type', 'solo')}` *(use `solo` to skip Demucs)*",
         f"- **Meter:** `{mus.get('meter', '4/4')}`",
-        f"- **Key (Written / Relative to Capo):** `{mus.get('key_written', 'C')}`",
-        f"- **Key (Sounding):** `{mus.get('key_sounding', mus.get('key_written', 'C'))}`",
+        f"- **Key (Written / Relative to Capo):** `{mus.get('key_written') or 'unknown'}`",
+        f"- **Key (Sounding):** `{mus.get('key_sounding') or mus.get('key_written') or 'unknown'}`",
         f"- **Tuning:** `{mus.get('tuning', 'EADGBE')}`",
         f"- **Capo:** `{mus.get('capo', 0)}`",
         f"- **Notation Layout:** `{mus.get('layout', 'guitar-linked-tab')}`",
@@ -333,6 +391,16 @@ def render_intake_md(manifest: dict[str, Any], probe_text: str = "") -> str:
         f"- **Notes:** {mus.get('notes', '')}",
         "",
     ]
+    prov = manifest.get("provenance") or {}
+    if prov:
+        lines.extend(["## Fact Provenance", ""])
+        lines.extend(f"- `{k}`: {v}" for k, v in sorted(prov.items()))
+        lines.extend([
+            "",
+            "_`user_intake` facts are confirmed by the user. `default`/`unknown`/`audio_estimated` facts are not: "
+            "audio/video evidence may override them (`th review --pre-engrave` blocks on a decisive mismatch)._",
+            "",
+        ])
     if probe_text:
         lines.extend(["## Media Probe", "", "```text", probe_text.strip(), "```", ""])
     return "\n".join(lines)

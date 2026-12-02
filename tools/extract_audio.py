@@ -68,12 +68,16 @@ def _run_roformer_stems(
     ckpt = DEFAULT_ROFORMER_MODEL if model_name in ("htdemucs", "bs-roformer", "roformer") else model_name
     if not as_json:
         print(f"Running audio-separator ({ckpt}) -> {out_dir} ...")
-    res = subprocess.run(
-        [sep_bin, str(stereo_wav), "--model_filename", ckpt, "--output_dir", str(out_dir), "--output_format", "WAV"],
-        check=False,
-        capture_output=as_json,
-        text=True,
-    )
+    try:
+        res = subprocess.run(
+            [sep_bin, str(stereo_wav), "--model_filename", ckpt, "--output_dir", str(out_dir), "--output_format", "WAV"],
+            check=False,
+            capture_output=as_json,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("audio-separator timed out after 600s.") from exc
     if res.returncode != 0:
         err = (res.stderr or res.stdout or "").strip()[-800:]
         raise RuntimeError(f"audio-separator failed (rc={res.returncode}): {err}")
@@ -214,6 +218,7 @@ def main() -> int:
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=120,
         )
         subprocess.run(
             [
@@ -232,7 +237,15 @@ def main() -> int:
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=120,
         )
+    except subprocess.TimeoutExpired:
+        emit_error(
+            "ffmpeg audio extraction timed out after 120s.",
+            hint="Check if the input file is corrupted or unusually long.",
+            as_json=args.json,
+        )
+        return 1
     except subprocess.CalledProcessError as exc:
         emit_error(
             f"ffmpeg audio extraction failed (rc={exc.returncode})",
@@ -254,12 +267,21 @@ def main() -> int:
         else:
             if not args.json:
                 print(f"Running Demucs ({args.model}) -> {stems_dir} ...")
-            res = subprocess.run(
-                [sys.executable, "-m", "demucs", "-n", args.model, "-o", str(stems_dir), str(stereo_wav)],
-                check=False,
-                capture_output=args.json,
-                text=True,
-            )
+            try:
+                res = subprocess.run(
+                    [sys.executable, "-m", "demucs", "-n", args.model, "-o", str(stems_dir), str(stereo_wav)],
+                    check=False,
+                    capture_output=args.json,
+                    text=True,
+                    timeout=600,
+                )
+            except subprocess.TimeoutExpired:
+                emit_error(
+                    "Demucs stem separation timed out after 600s.",
+                    hint="Trim the clip with --start/--end or switch to --separator roformer.",
+                    as_json=args.json,
+                )
+                return 1
             if res.returncode != 0:
                 emit_error(
                     "Demucs failed or is not installed in tools/.venv.",

@@ -66,6 +66,7 @@ def extract_single_frame(video: Path, ts: float, out_path: Path) -> None:
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        timeout=30,
     )
 
 
@@ -127,6 +128,7 @@ def main() -> int:
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=120,
         )
         frames = sorted(frames_dir.glob("frame_*.jpg"))
         for idx, fp in enumerate(frames):
@@ -161,6 +163,7 @@ def main() -> int:
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=120,
             )
 
         manifest["artifacts"]["frames_contact_sheet"] = str(sheet_path.relative_to(bundle))

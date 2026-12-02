@@ -37,7 +37,30 @@ video = [
     "opencv-python-headless>=4.9.0,<4.12",
     "mediapipe>=0.10.14,<0.10.22",
 ]
+serve = [
+    "mcp>=1.9,<2",
+]
 dev = [
     "pytest>=8.0.0",
     "music21>=9.1.0",
+    "ruff>=0.8.0",
 ]
+
+[project.scripts]
+th = "cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["cli"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+# Pyflakes (undefined names, unused imports/variables) + syntax errors. `sys.path` bootstrapping in
+# every tool means imports intentionally follow code (E402), so it is not enabled.
+select = ["E9", "F"]

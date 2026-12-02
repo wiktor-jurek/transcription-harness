@@ -24,7 +24,7 @@ from extract_notes import (
     recommend_best_take,
 )
 from manifest import default_manifest
-from music_theory import TUNINGS, midi_to_name
+from music_theory import TUNINGS
 from review_score import evaluate_stop_gate, review_score_data
 
 

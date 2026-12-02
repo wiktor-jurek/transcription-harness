@@ -239,7 +239,11 @@ def main() -> int:
         json.dumps(candidates),
         "--json",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        emit_error("auto_refine try-patch timed out after 300s.", as_json=args.json)
+        return 1
     try_out: dict[str, Any] | None = None
     if res.stdout.strip():
         try:
